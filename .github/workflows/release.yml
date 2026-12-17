@@ -46,7 +46,7 @@ jobs:
       ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.zig-global
     steps:
       - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v4
+      - uses: jdx/mise-action@v5
       - name: Assert tag matches build.zig.zon
         run: scripts/assert-version.sh "${GITHUB_REF_NAME#v}"
       # Restore-only: reuse the global cache (package tarballs p/*.tar.gz, plus compiled
@@ -54,7 +54,7 @@ jobs:
       # default-branch caches. Linux-only in practice (CI has no macOS jobs); macOS
       # builds rely on the retried fetch below.
       - name: Restore zig global cache from main
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@v6
         with:
           path: ${{ github.workspace }}/.zig-global
           key: zig-global-${{ runner.os }}-zig0.17.1-${{ hashFiles('vendor/sqlite/sqlite3.c', 'build.zig', 'build.zig.zon') }}
@@ -124,16 +124,16 @@ jobs:
         with: { name: zigbase-linux-arm64, path: docker-ctx/arm64 }
       - name: chmod binaries
         run: chmod +x docker-ctx/amd64/zigbase docker-ctx/arm64/zigbase
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: "Docker metadata (tags: latest, X.Y.Z, X.Y, X)"
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/valthon/zigbase
           tags: |
@@ -144,7 +144,7 @@ jobs:
       # NOTE: the first push creates the GHCR package as PRIVATE — a repo owner must
       # flip it to Public once (Package settings → Change visibility).
       - name: Build + push multi-arch image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: docker-ctx
           file: Dockerfile
@@ -159,7 +159,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           # node 24 ships npm >= 11.5, required for OIDC trusted publishing.
           node-version: 24
@@ -200,7 +200,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           registry-url: "https://registry.npmjs.org"
