@@ -52,7 +52,7 @@ SDK_SUITES = {
         "argv": (
             "mise", "exec", "node@24", "--", "node",
             "node_modules/vitest/vitest.mjs", "run", "--config", "vitest.config.ts",
-            "--maxWorkers=2", "--minWorkers=1",
+            "--maxWorkers=2",
         ),
         "requirements": {
             "tools": {"python": "3.13", "node": "24"},

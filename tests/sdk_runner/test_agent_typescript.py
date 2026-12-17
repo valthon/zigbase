@@ -47,7 +47,7 @@ class TypeScriptRunnerTest(unittest.TestCase):
         self.assertEqual(report["argv"], [
             "mise", "exec", "node@24", "--", "node",
             "node_modules/vitest/vitest.mjs", "run", "--config", "vitest.config.ts",
-            "--maxWorkers=2", "--minWorkers=1",
+            "--maxWorkers=2",
         ])
         self.assertEqual(report["limits"], {
             "timeout_seconds": 180, "output_limit_bytes": 1048576,
