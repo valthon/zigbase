@@ -26,7 +26,7 @@ the same thing with a named volume pre-wired.
 
 ## Image details
 
-- **Base:** `gcr.io/distroless/static-debian12:nonroot` — no shell, no package manager,
+- **Base:** `gcr.io/distroless/static-debian13:nonroot` — no shell, no package manager,
   just the CA bundle and a numeric non-root user (uid/gid `65532`). The binary is already
   statically linked (musl); distroless is chosen over `scratch` specifically because
   ZigBase's outbound TLS clients (SMTP/STARTTLS mail delivery, a Postgres backend with
@@ -65,7 +65,7 @@ official archive SHA-256 is
 `3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a`.
 
 The final runtime base and the build target must agree. In particular,
-`gcr.io/distroless/static-debian12:nonroot` has no glibc dynamic loader, so build a static musl
+`gcr.io/distroless/static-debian13:nonroot` has no glibc dynamic loader, so build a static musl
 artifact (for example, `zig build -Dtarget=x86_64-linux-musl -Doptimize=safe`) before
 copying it there. A native glibc build copied into that image exits as
 `exec /path/to/app: no such file or directory` even though the file exists. If you intentionally

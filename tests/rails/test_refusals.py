@@ -41,6 +41,45 @@ def _db(source):
     return connection
 
 
+def _plant_real_in_integer_column(source, table, column, value):
+    """Store `value` with the REAL storage class in an INTEGER-declared column.
+
+    SQLite 3.55 applies INTEGER affinity to the exact lower bound -2**63 (older
+    releases left it REAL), so a plain UPDATE no longer produces the REAL a database
+    written by an older SQLite still holds. Declare the column BLOB (no affinity) for
+    the write, then restore the original declaration: the stored value keeps its
+    storage class, exactly as in such a database file.
+    """
+    path = next((source / "db").glob("*.sqlite3"))
+    declared, untyped = f'"{column}" integer', f'"{column}" blob'
+
+    def redeclare(old, new):
+        connection = sqlite3.connect(path)
+        (version,) = connection.execute("PRAGMA schema_version").fetchone()
+        connection.execute("PRAGMA writable_schema = ON")
+        changed = connection.execute(
+            "UPDATE sqlite_schema SET sql = replace(sql, ?, ?) WHERE type = 'table' AND name = ?",
+            (old, new, table),
+        ).rowcount
+        assert changed == 1
+        connection.execute(f"PRAGMA schema_version = {version + 1}")
+        connection.commit()
+        connection.close()
+
+    redeclare(declared, untyped)
+    connection = sqlite3.connect(path)
+    connection.execute(f'UPDATE "{table}" SET "{column}" = ?', (value,))
+    connection.commit()
+    connection.close()
+    redeclare(untyped, declared)
+    connection = sqlite3.connect(path)
+    assert connection.execute(
+        f'SELECT DISTINCT typeof("{column}") FROM "{table}"'
+    ).fetchall() == [("real",)]
+    assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    connection.close()
+
+
 # ---------------------------------------------------------------------------
 # The drift guard the catalogue advertises
 # ---------------------------------------------------------------------------
@@ -1721,10 +1760,7 @@ def test_the_timestamp_refusal_does_not_name_a_decision_that_cannot_exist(
 def test_the_smallest_integer_the_target_refuses_is_refused(mutable_source, workspace):
     """The engine accumulates the magnitude before applying the sign, so the exact
     lower bound overflows on its way in."""
-    connection = _db(mutable_source)
-    connection.execute("UPDATE clubs SET posts_count = -9223372036854775808.0")
-    connection.commit()
-    connection.close()
+    _plant_real_in_integer_column(mutable_source, "clubs", "posts_count", -(2.0**63))
     src, decisions = _decide(mutable_source)
     with pytest.raises(rails2zb.RailsError, match="outside the range"):
         rails2zb.extract(src, decisions, workspace / "bundle")

@@ -14,10 +14,10 @@
 # std.crypto.tls.Client, which loads the SYSTEM CA bundle from disk at runtime
 # (src/mail/mailer.zig: Certificate.Bundle.rescan). `scratch` ships no
 # /etc/ssl/certs and would make every outbound TLS call fail closed the moment
-# an operator configures SMTP/Postgres/OAuth/Sentry. distroless/static-debian12
+# an operator configures SMTP/Postgres/OAuth/Sentry. distroless/static-debian13
 # ships the CA bundle + a numeric nonroot user and nothing else — same minimal
 # attack surface as scratch, but TLS actually works.
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian13:nonroot
 
 # ZIGBASE_HTTP_HOST=0.0.0.0 overrides the binary's secure-by-default loopback
 # bind (src/config.zig: http_host default "127.0.0.1"). Inside a container that
@@ -28,7 +28,7 @@ ENV ZIGBASE_HTTP_HOST=0.0.0.0 \
     ZIGBASE_HTTP_PORT=8090 \
     ZIGBASE_DATA_DIR=/data
 
-# distroless/static-debian12:nonroot already provides uid/gid 65532 ("nonroot").
+# distroless/static-debian13:nonroot already provides uid/gid 65532 ("nonroot").
 # /data is declared as a volume so `docker run -v zigbase_data:/data` (a named
 # volume, auto-created and owned by root by the Docker engine) or a pre-chowned
 # bind mount both work; see docs/docker.md for the bind-mount chown caveat.

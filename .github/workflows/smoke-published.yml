@@ -74,7 +74,7 @@ jobs:
             platform_pkg: "@zigbase/server-darwin-x64"
     steps:
       - name: Set up Node 24 (npm 11.x)
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
 

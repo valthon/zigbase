@@ -1,0 +1,6 @@
+# Lint scope for the repo-level Python (tools/, evals/, tests/) that CI checks with a bare
+# `ruff check`. Ruff 0.16 widened its zero-config default from E4/E7/E9/F to ~400 rules; pin
+# the previous default here so bumping the pinned ruff does not silently widen the gate.
+# Adopting more rules is a deliberate change of its own. clients/python has its own config.
+[lint]
+select = ["E4", "E7", "E9", "F"]

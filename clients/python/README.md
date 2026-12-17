@@ -76,8 +76,8 @@ from zigbase import FileAuthStore, ZigBase
 store = FileAuthStore("~/.config/myapp/zb_auth.json")
 zb = ZigBase("http://127.0.0.1:8090", auth_store=store, auto_refresh=True)
 
-zb.auth_store.is_valid   # local JWT-exp check (UX only -- see security note)
-zb.auth_store.record     # the authenticated record, or None
+zb.auth_store.is_valid  # local JWT-exp check (UX only -- see security note)
+zb.auth_store.record  # the authenticated record, or None
 zb.collection("users").auth_refresh()
 zb.collection("users").logout()  # clears the store
 
@@ -210,11 +210,13 @@ streaming/replay support is tracked separately.
 
 ```python
 with open("cover.png", "rb") as f:
-    rec = posts.create({
-        "title": "Hi",
-        "status": "draft",
-        "cover": (f.name, f.read(), "image/png"),
-    })
+    rec = posts.create(
+        {
+            "title": "Hi",
+            "status": "draft",
+            "cover": (f.name, f.read(), "image/png"),
+        }
+    )
 
 # Build a URL to the stored file:
 url = zb.files.get_url(rec, rec["cover"])
@@ -257,8 +259,8 @@ events = zb.analytics.events(name="post.viewed", limit=50)
 totals = zb.analytics.rollup("daily-signups", from_="2026-01-01T00:00:00.000Z")
 
 # Senders: verified From-address management (requires ZigBase >= 0.9.0/0.10.0).
-zb.senders.create("noreply@example.com")           # sends a verification email
-verified = zb.senders.verify("SENDER_ID", token)    # bool
+zb.senders.create("noreply@example.com")  # sends a verification email
+verified = zb.senders.verify("SENDER_ID", token)  # bool
 ```
 
 `with_account` returns a sibling client that shares this instance's `auth_store` **and**
@@ -277,6 +279,7 @@ pip install 'zigbase[realtime]'
 
 ```python
 async with AsyncZigBase("http://127.0.0.1:8090") as zb:
+
     def on_event(e):
         print(e.action, e.record["id"])  # "create" | "update" | "delete"
 
@@ -356,8 +359,8 @@ from zbase_gen import PostCreate, PostStatus, create_client
 zb = create_client("http://127.0.0.1:8090")
 
 post = zb.posts.get_one("REC123")
-post.title    # str
-post.status   # PostStatus | None (a generated enum from the select field)
+post.title  # str
+post.status  # PostStatus | None (a generated enum from the select field)
 
 created = zb.posts.create(PostCreate(title="Hi", status=PostStatus.DRAFT))
 page = zb.posts.get_list(

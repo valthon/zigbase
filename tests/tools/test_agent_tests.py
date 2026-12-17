@@ -261,7 +261,7 @@ def test_sdk_suite_uses_fixed_command_and_package_directory(monkeypatch):
     assert argv == [
         "mise", "exec", "node@24", "--", "node",
         "node_modules/vitest/vitest.mjs", "run", "--config", "vitest.config.ts",
-        "--maxWorkers=2", "--minWorkers=1",
+        "--maxWorkers=2",
     ]
     assert options["cwd"] == ROOT / "clients/typescript"
     assert options["timeout"] == 17 and options["output_limit"] == 1234

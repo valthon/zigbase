@@ -24,7 +24,7 @@ type ListArgs = Parameters<CollectionService["getList"]>;
 function mockClient() {
   const inner = {
     name: "posts",
-    getList: vi.fn<ListArgs, Promise<{ page: number; perPage: number; totalItems: number; totalPages: number; items: Record<string, unknown>[] }>>(
+    getList: vi.fn<(...args: ListArgs) => Promise<{ page: number; perPage: number; totalItems: number; totalPages: number; items: Record<string, unknown>[] }>>(
       async () => ({ page: 1, perPage: 30, totalItems: 0, totalPages: 0, items: [] }),
     ),
     getOne: vi.fn(async (id: string) => ({ id })),
