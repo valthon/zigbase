@@ -126,9 +126,11 @@ imply passing the other.**
 zig build test --summary all
 ```
 
-> **Caveat:** `zig build test` prints a spurious `failed command: …` line even when everything
-> passes. The authoritative signal is the `Build Summary: N/N tests passed` line — hence
-> `--summary all`. There is no per-test filter wired into `build.zig`.
+> **Caveat:** `zig build test` can print a stale `failed command: …` label after every test has
+> passed (#261). Check both the shell exit status and the final `Build Summary` line — hence
+> `--summary all` — and never ignore a nonzero exit, a signal, or a failed test.
+> [`tests/test_runner/`](tests/test_runner/README.md) reproduces the label. Consumer apps avoid it
+> with `zigbase.addTest`. There is no per-test filter wired into `build.zig`.
 
 CI also runs the suite with `-Ddev-mode=false` (the production gate), so a test that depends on a
 dev-only seam must be gated accordingly.
@@ -175,8 +177,8 @@ python -m playwright install --with-deps --only-shell chromium
 
 [`tests/admin/conftest.py`](tests/admin/conftest.py) is the harness: it builds the binary, launches
 a real server with `--insecure-cookies`, and drives the admin SPA with headless Chromium. It is
-parallel-safe (each server binds its own free port and tempdir), so `-n auto` is fine;
-`tests/smtp` must stay serial because it binds a fixed TLS port.
+parallel-safe (each server binds its own free port and tempdir), so `-n auto` is fine. Run
+`tests/smtp` serially: it is a live TLS delivery test, and CI runs it that way.
 
 ### 2b. Agent-evaluation harness
 
@@ -225,6 +227,10 @@ zig build fuzz --fuzz=100000      # bounded coverage-guided parser fuzzing
 The parser fuzz targets cover filter/query grammars, PostgreSQL connection strings, and
 WebAuthn CBOR/authenticator data. Use `zig build fuzz --fuzz` to run continuously;
 `zig build fuzz` executes only the checked-in seed corpora and exits.
+
+`examples/plugins` embeds its `frontend/dist`, so run its `./frontend/build.sh` before its
+`zig build`. `examples/golfsim` reads its own `frontend/dist` when it serves, so build that frontend
+before running or testing it.
 
 CI additionally builds all three examples and several fixture binaries, and runs PostgreSQL,
 PostgreSQL-over-TLS, S3/MinIO, and the four client-SDK jobs. If your change touches a client SDK's
@@ -315,7 +321,8 @@ part of every PR, not an afterthought.
 - **The three examples are a deliberate complexity ladder** — `examples/blog` (basic hooks, route, cron, and frontend), `examples/golfsim` (a realistic app), `examples/plugins` (the advanced comptime surface).
   Update their code *and* READMEs when behavior, defaults, fields, APIs, or access rules change,
   and keep blog the simplest and plugins the most advanced. Each is a standalone consumer package
-  with its own vendored `zig-pkg/zap` — do not edit vendored dependencies.
+  with a path dependency on the repository root. Zig fetches packages into the git-ignored
+  `zig-pkg/`; do not edit them, or the sources under `vendor/`.
 
 If any docs or site content changed:
 
@@ -357,7 +364,44 @@ review threads are resolved.
 | `tests/admin/` | Playwright browser suite (drives `data-test=` hooks in the SPA) |
 | `docs/` | Canonical documentation |
 
-[`CLAUDE.md`](CLAUDE.md) has a longer architectural tour of the parts that span multiple files.
+### Architecture notes
+
+These are the parts that span several files.
+
+- **Library and binary.** `build.zig` compiles `src/root.zig` into the `zigbase` module (libc, the
+  vendored SQLite, `zap`). `src/main.zig` is the stock consumer: it enables `.enable_typegen`,
+  `.mail = .{}` and `.auth.two_factor` (TOTP and WebAuthn), then calls `runCli(init)`. An embedded
+  `zigbase.App(.{})` uses the library defaults and does not get those opt-ins.
+- **`App(comptime cfg)`.** Configuration is assembled and validated at compile time. An unknown key,
+  a misspelled hook phase or a wrong-typed handler is a `@compileError`, never a runtime failure.
+  [`docs/framework.md`](docs/framework.md) §3 lists every key.
+- **Request lifecycle.** `server.zig` (zap listener) → `router.zig` → a handler in `api/`. Record
+  reads and writes go through `records.zig` and the curated `data.zig` facade, which is also what
+  hooks and custom routes get. `query/` turns the query string into parameter-bound SQL; see
+  [Identifier handling](docs/security-audit.md#identifier-handling-three-mechanisms-correction) for
+  how table and column names are kept safe.
+- **Database connections (`db.zig`).** A pool of warm reader connections, plus one writer guarded by
+  a mutex, in WAL mode. Hook, job and route code obtains a `Data`/`Db` from the pool. `before` hooks
+  on the HTTP create/update/delete path run inside the write transaction, so what they write through
+  `ctx.records()` commits or rolls back with the triggering write.
+- **Schema and provisioning.** A comptime `.collections` literal is lowered by
+  `provision.buildCollections` and provisioned at startup: missing collections are created, fields
+  are added, and relations are resolved by name. Each field carries a stable 8-character id (an FNV
+  hash of collection and field). `ddl.rebuildPlan` matches old and new fields by that id, which
+  preserves data through a table rebuild. The physical SQLite column has the human field name, so a
+  raw-SQL migration can `CREATE INDEX ON posts(status)` directly and `.indexes` names provisioned
+  columns. Non-additive changes and tables a migration owns go through `.migrations`.
+- **Events and realtime.** `events.zig` defines `RecordEvent`, `ErrorEvent` and `JobEvent`; the
+  `Dispatch` is built at comptime from `cfg.hooks`. `realtime/` re-applies each collection's
+  `viewRule` per record on delivery, and authorizes a delete event against a pre-delete snapshot.
+- **Admin UI.** `src/admin.zig` serves the SPA: `src/admin/app.js` plus the modules in
+  `src/admin/views/` and `src/admin/lib/`. Each file is `@embedFile`-d by name in `src/admin.zig`,
+  so a new module must be listed there. A consumer's own frontend is embedded separately, with
+  `embedStaticDir` in `build.zig`.
+- **Pluggable backends.** `files/storage.zig` defines the `Storage` vtable (local disk by default,
+  S3 with `-Ds3=true` and `ZIGBASE_S3_*`), and `mail/mailer.zig` defines `Mailer` (log, SMTP,
+  command, SES, Postmark, capture). Consumers wrap a backend in a `create`/`interface`/`deinit` type
+  and select it with `App(.{ .storage = T, .mailer = T })`.
 
 ## License
 
