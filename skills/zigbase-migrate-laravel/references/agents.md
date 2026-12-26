@@ -449,7 +449,7 @@ Machine-readable indexes: <https://valthon.github.io/zigbase/llms.txt> and
 
 ## Conventions if you are contributing to ZigBase itself
 
-Different job, different rules — those live in the repository's `CLAUDE.md` and
+Different job, different rules — those live in the repository's `AGENTS.md` and
 `CONTRIBUTING.md`. The short version: changelog entries go in `changelog.d/`
 fragments and never in `CHANGELOG.md`; published docs under
 `site/content/docs/` are generated and must never be hand-edited; and a

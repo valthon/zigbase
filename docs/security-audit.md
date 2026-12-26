@@ -70,7 +70,7 @@ collection (with a prominent startup warning for every one).
 | F19 | Relation validation ignored the target's tenant scope: id-existence oracle + cross-tenant cascade on delete | Authz / Tenancy | Med | A | Low (needs an already-leaked id; ids are 15 CSPRNG base36 chars) | **Fixed** |
 
 Items deliberately re-assessed as **not exploitable**: rule **parse errors fail *closed*** (a
-malformed rule yields a 500, the write never runs — see F3 notes); `expand` **does** re-apply the
+malformed rule yields a 500, the write is never committed — see F3 notes); `expand` **does** re-apply the
 target collection's `viewRule` per record; relation-path traversal is type-checked; multipart
 filenames are sanitized; the static root percent-decodes the request path single-pass (in-house,
 never recursively — so double-encoding cannot smuggle a `..`) **before** rejecting `..`/backslash/NUL
@@ -81,7 +81,7 @@ while percent-encoded filenames stay servable; the F10 symlink guard runs afterw
 
 ## Identifier handling: three mechanisms (correction)
 
-An earlier version of this audit — and the architecture note in `CLAUDE.md` that points at it —
+An earlier version of this audit — and the architecture note in `CLAUDE.md` that pointed at it —
 stated that **every** interpolated identifier is "gated through `schema.isValidIdentifier` before
 interpolation". That is not what the code does, and stating it that way was misleading in a
 document people reason about injection risk from: the query layer (`src/query/joiner.zig`) calls

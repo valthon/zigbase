@@ -3,7 +3,7 @@
 //! Trap-oriented, not a feature tour: every section is something that silently
 //! does the wrong thing if you assume the obvious. Contributor traps for the
 //! ZigBase repo itself (changelog fragments, the root.zig test block, the
-//! browser suite) belong in this repo's own CLAUDE.md, NOT here.
+//! browser suite) belong in this repo's own AGENTS.md, NOT here.
 //!
 //! It describes CURRENT behavior only — `commands_named` below, and the scan test
 //! that checks against it, are the guard rail against this text drifting ahead of
