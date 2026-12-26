@@ -108,6 +108,9 @@ Important choices include:
 - Auth configuration: review password identity fields and port every enabled non-password method.
 - Auth rules: only `verified = true` maps directly, to ZigBase's `require_verified`; disabled or
   other PocketBase login rules require an explicit replacement decision.
+- Update rules: ZigBase checks an update rule on the stored record and again on the updated one.
+  A rule that must let a record change owner or state may need a
+  [route or another rule](recipes.md#let-callers-claim-join-hand-over-or-reopen-a-record).
 - Hidden fields: PocketBase also makes hidden fields non-superuser-write-protected. ZigBase's
   `hidden` flag only suppresses reads, so each non-system hidden field must be omitted or replaced
   with a trusted write boundary before self-service updates are enabled.

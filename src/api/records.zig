@@ -322,14 +322,16 @@ pub fn storedRelationsReadable(alloc: std.mem.Allocator, w: *db.Db, col: schema.
         }
     }
     if (!relevant) return false;
-    try lockUploadRecord(alloc, w, col, rid);
+    try lockRecord(alloc, w, col, rid);
     var read_ctx = rctx.*;
     read_ctx.method = "GET";
     read_ctx.data = null;
     return policy.authorizes(alloc, w, col, .view, rid, &read_ctx);
 }
 
-fn lockUploadRecord(alloc: std.mem.Allocator, w: *db.Db, col: schema.Collection, rid: []const u8) !void {
+/// PostgreSQL: hold `rid` against every other writer until the caller's transaction ends, so an
+/// authorization of the stored row stays true through the write. SQLite has one writer at a time.
+pub fn lockRecord(alloc: std.mem.Allocator, w: *db.Db, col: schema.Collection, rid: []const u8) !void {
     if (db.dbDialect(w).kind != .postgres) return;
     const table = try @import("../ddl.zig").quoteIdent(alloc, col.name);
     defer alloc.free(table);
@@ -344,7 +346,7 @@ fn lockUploadRecord(alloc: std.mem.Allocator, w: *db.Db, col: schema.Collection,
 /// Cleanup must enqueue from the exact snapshot the authorized mutation removes.
 /// Lock only after preauthorization; concurrent changes require a fresh request.
 fn lockCleanupSnapshot(alloc: std.mem.Allocator, w: *db.Db, col: schema.Collection, rid: []const u8, snapshot: std.json.Value) !bool {
-    try lockUploadRecord(alloc, w, col, rid);
+    try lockRecord(alloc, w, col, rid);
     const current = (try records.get(alloc, w, col, rid)) orelse return false;
     defer records.freeRecord(alloc, current);
     const before = try std.json.Stringify.valueAlloc(alloc, snapshot, .{});
@@ -416,21 +418,40 @@ pub fn abilities(ctx: *http.RequestCtx) anyerror!http.Response {
     return jsonResponse(ctx, 200, .{ .object = obj });
 }
 
-/// The one body-ingestion path for record create/update: parse the body
-/// (multipart form fields or JSON), apply the multipart schema coercion, and
-/// plan file fields. Centralized so no entry point can skip the coercion.
-/// Returns `.resp` with the mapped 400/413 client error when the body or file
-/// plan is invalid; OutOfMemory propagates.
-const Prepared = union(enum) { plan: file_plan.AllPlan, resp: http.Response };
-
-fn prepareRecordData(ctx: *http.RequestCtx, col: schema.Collection, existing: ?std.json.Value) anyerror!Prepared {
-    const app = ctx.app.?;
-    const raw = if (ctx.form_fields) |ff| ff else (std.json.parseFromSlice(std.json.Value, ctx.allocator.a, ctx.body, .{}) catch
-        return .{ .resp = try ApiError.badRequest("Invalid JSON body.").toResponse(ctx.allocator.a) }).value;
+/// The one body-ingestion path for record create/update, in two steps because an update must
+/// authorize the stored row between them: parse the body (multipart form fields or JSON) and apply
+/// the multipart schema coercion, then plan the file fields (`planRecordFiles`). Centralized so no
+/// entry point can skip the coercion. Null when the body is not JSON.
+fn parseRecordBody(ctx: *http.RequestCtx, col: schema.Collection) !?std.json.Value {
     // Multipart values are verbatim strings; make them behave like a JSON client.
     // JSON bodies (form_fields == null) are never coerced.
-    const coerced = if (ctx.form_fields != null) try records.coerceFormFields(ctx.allocator.a, col, raw) else raw;
-    const all = file_plan.planAllFileFields(app.io, ctx.allocator.a, col, coerced, ctx.files, existing) catch |e| switch (e) {
+    if (ctx.form_fields) |ff| return try records.coerceFormFields(ctx.allocator.a, col, ff);
+    return (std.json.parseFromSlice(std.json.Value, ctx.allocator.a, ctx.body, .{}) catch return null).value;
+}
+
+fn invalidJson(ctx: *http.RequestCtx) !http.Response {
+    return ApiError.badRequest("Invalid JSON body.").toResponse(ctx.allocator.a);
+}
+
+/// `.resp` is the mapped 400/413 client error of an invalid file plan; OutOfMemory propagates.
+/// On an update that error can depend on the files `existing` holds, so it is returned only to a
+/// caller who may update the record.
+const Prepared = union(enum) {
+    plan: file_plan.AllPlan,
+    resp: http.Response,
+
+    /// What `@request.data.*` reads: the planned data, or the body when no plan could be made.
+    fn ruleData(self: Prepared, body: std.json.Value) std.json.Value {
+        return switch (self) {
+            .plan => |p| p.data,
+            .resp => body,
+        };
+    }
+};
+
+fn planRecordFiles(ctx: *http.RequestCtx, col: schema.Collection, body: std.json.Value, existing: ?std.json.Value) anyerror!Prepared {
+    const app = ctx.app.?;
+    const all = file_plan.planAllFileFields(app.io, ctx.allocator.a, col, body, ctx.files, existing) catch |e| switch (e) {
         // 413 carries its OWN registered code: the caller fixes this by sending less
         // data, so it must never be indistinguishable from a server fault (`internal`).
         error.TooLarge => return .{ .resp = try ApiError.withCode(413, .payload_too_large, "File too large.").toResponse(ctx.allocator.a) },
@@ -460,7 +481,8 @@ pub fn create(ctx: *http.RequestCtx) anyerror!http.Response {
         defer app.pool.releaseReader(&r);
         col_lease = try resolveCollection(ctx, &r);
         const col = col_lease.col orelse return ApiError.notFound().toResponse(ctx.allocator.a);
-        const all = switch (try prepareRecordData(ctx, col, null)) {
+        const body = (try parseRecordBody(ctx, col)) orelse return invalidJson(ctx);
+        const all = switch (try planRecordFiles(ctx, col, body, null)) {
             .plan => |p| p,
             .resp => |resp| return resp,
         };
@@ -681,7 +703,16 @@ fn updateImpl(ctx: *http.RequestCtx, comptime is_resumable: bool, resumable: if 
         upload_lease = try resolveCollection(ctx, &r);
         const upload_col = upload_lease.col orelse return ApiError.notFound().toResponse(ctx.allocator.a);
         const snapshot = (try records.get(ctx.allocator.a, &r, upload_col, rid)) orelse return ApiError.notFound().toResponse(ctx.allocator.a);
-        const planned = switch (try prepareRecordData(ctx, upload_col, snapshot)) {
+        const body = (try parseRecordBody(ctx, upload_col)) orelse return invalidJson(ctx);
+        const prepared = try planRecordFiles(ctx, upload_col, body, snapshot);
+        const preflight = buildContext(ctx, &r, prepared.ruleData(body));
+        switch (policy.decide(upload_col, .update, &preflight)) {
+            .deny_locked => return forbidden(ctx),
+            .allow => {},
+            .check => if (!try policy.authorizes(ctx.allocator.a, &r, upload_col, .update, rid, &preflight))
+                return ApiError.notFound().toResponse(ctx.allocator.a),
+        }
+        const planned = switch (prepared) {
             .plan => |p| p,
             .resp => |resp| return resp,
         };
@@ -689,13 +720,6 @@ fn updateImpl(ctx: *http.RequestCtx, comptime is_resumable: bool, resumable: if 
             // Normal multipart ignores unknown file fields. A resumable commit
             // must not acknowledge a removed/retyped target as a successful no-op.
             if (planned.writes.len != 1) return ApiError.conflict("Upload file field no longer exists.").toResponse(ctx.allocator.a);
-        }
-        const preflight = buildContext(ctx, &r, planned.data);
-        switch (policy.decide(upload_col, .update, &preflight)) {
-            .deny_locked => return forbidden(ctx),
-            .allow => {},
-            .check => if (!try policy.authorizes(ctx.allocator.a, &r, upload_col, .update, rid, &preflight))
-                return ApiError.notFound().toResponse(ctx.allocator.a),
         }
         upload_plan = planned;
         upload_snapshot = try std.json.Stringify.valueAlloc(ctx.allocator.a, snapshot, .{});
@@ -728,7 +752,16 @@ fn updateImpl(ctx: *http.RequestCtx, comptime is_resumable: bool, resumable: if 
     const col = col_lease.col orelse return ApiError.notFound().toResponse(ctx.allocator.a);
     if (upload_plan != null and !try uploadSchemaUnchanged(ctx.allocator.a, w, upload_lease.col.?))
         return ApiError.conflict("Collection changed during upload; reload and retry.").toResponse(ctx.allocator.a);
-    if (upload_plan != null) try lockUploadRecord(ctx.allocator.a, w, col, rid);
+    if (upload_plan != null) try lockRecord(ctx.allocator.a, w, col, rid);
+
+    // Everything decided before the row lookup answers the same for an id that does not exist.
+    const patch = if (upload_plan == null) ((try parseRecordBody(ctx, col)) orelse return invalidJson(ctx)) else .null;
+    var rctx = buildContext(ctx, w, null);
+    // No active account (mirror create). An upload was authorized before its transfer; a membership
+    // lost since then is refused with the tenant check below.
+    const tenant_scoped = app.tenancy.enabled and !rctx.is_superuser and !rctx.cross_tenant and col.options.tenant_field != null;
+    if (upload_plan == null and tenant_scoped and rctx.account_id.len == 0) return forbidden(ctx);
+
     const existing = (try records.get(ctx.allocator.a, w, col, rid)) orelse return ApiError.notFound().toResponse(ctx.allocator.a);
     if (comptime is_resumable) {
         const expected = resumable;
@@ -749,17 +782,8 @@ fn updateImpl(ctx: *http.RequestCtx, comptime is_resumable: bool, resumable: if 
             return ApiError.conflict("Record changed during upload; reload and retry.").toResponse(ctx.allocator.a);
     }
 
-    const all = upload_plan orelse switch (try prepareRecordData(ctx, col, existing)) {
-        .plan => |p| p,
-        .resp => |resp| return resp,
-    };
-    const data = all.data;
-
-    const data2 = prepAuthData(ctx, col, data, false) catch |e| switch (e) {
-        error.BadPassword => return ApiError.badRequest("A password of the required length is required.").toResponse(ctx.allocator.a),
-        error.OutOfMemory => return e,
-    };
-    const rctx = buildContext(ctx, w, data);
+    const prepared: Prepared = if (upload_plan) |p| .{ .plan = p } else try planRecordFiles(ctx, col, patch, existing);
+    rctx.data = prepared.ruleData(patch);
     if (comptime is_resumable) {
         // buildContext independently resolves authorization. Never accept an
         // anonymous fallback if an operational failure or revocation occurred.
@@ -771,20 +795,13 @@ fn updateImpl(ctx: *http.RequestCtx, comptime is_resumable: bool, resumable: if 
     const decision = policy.decide(col, .update, &rctx);
     if (decision == .deny_locked) return forbidden(ctx);
 
-    // Tenant pre-authorization (defense-in-depth, symmetric with delete's pre-hook authz): for a
-    // tenant-owned collection, confirm the TARGET row belongs to the active account before the
-    // before_update hook (and before BEGIN on non-upload requests). Uploads already preauthorized
-    // their snapshot before transfer. A cross-tenant PUT never triggers hook side
-    // effects against another account's record. The in-txn `.check` guard still independently
-    // rejects a cross-tenant MOVE (changing tenant_field on a row you DO own).
-    if (app.tenancy.enabled and !rctx.is_superuser and !rctx.cross_tenant) {
-        if (col.options.tenant_field) |tf| {
-            if (rctx.account_id.len == 0) return forbidden(ctx); // no active account (mirror create)
-            const owner = if (existing == .object) existing.object.get(tf) else null;
-            const owner_id = if (owner) |o| (if (o == .string) o.string else "") else "";
-            if (!std.mem.eql(u8, owner_id, rctx.account_id))
-                return ApiError.notFound().toResponse(ctx.allocator.a);
-        }
+    // Tenant pre-authorization: refuse a row of another account before BEGIN. The row checks below
+    // enforce the same scope again, on the stored row and (a cross-tenant MOVE) on the updated one.
+    if (tenant_scoped) {
+        const owner = if (existing == .object) existing.object.get(col.options.tenant_field.?) else null;
+        const owner_id = if (owner) |o| (if (o == .string) o.string else "") else "";
+        if (rctx.account_id.len == 0 or !std.mem.eql(u8, owner_id, rctx.account_id))
+            return ApiError.notFound().toResponse(ctx.allocator.a);
     }
 
     // One deferred rollback covers both errors and HTTP error responses.
@@ -793,6 +810,25 @@ fn updateImpl(ctx: *http.RequestCtx, comptime is_resumable: bool, resumable: if 
         try w.beginImmediate();
         txn_open = true;
     }
+
+    // The rule, ability and tenant scope must accept the row as it is STORED, before any hook runs,
+    // and again as UPDATED (below): otherwise a request could satisfy them with the values it
+    // writes. Checked under the row lock, so the row cannot change in between. A miss is the 404 of
+    // an unknown id, and it comes before any error about the body or the stored files.
+    const guard: ?policy.Guard = if (decision == .check) (try policy.compilePredicate(ctx.allocator.a, w, col, .update, &rctx)).? else null;
+    if (guard) |g| {
+        try lockRecord(ctx.allocator.a, w, col, rid);
+        if (!try records.guardPasses(ctx.allocator.a, w, col, rid, g)) return ApiError.notFound().toResponse(ctx.allocator.a);
+    }
+    const all = switch (prepared) {
+        .plan => |p| p,
+        .resp => |resp| return resp,
+    };
+    const data2 = prepAuthData(ctx, col, all.data, false) catch |e| switch (e) {
+        error.BadPassword => return ApiError.badRequest("A password of the required length is required.").toResponse(ctx.allocator.a),
+        error.OutOfMemory => return e,
+    };
+
     const cleanup_files = app.files.cleanup != null and hasFileFields(col);
     if (cleanup_files and upload_plan == null and !try lockCleanupSnapshot(ctx.allocator.a, w, col, rid, existing))
         return ApiError.conflict("Record changed before mutation; reload and retry.").toResponse(ctx.allocator.a);
@@ -843,14 +879,9 @@ fn updateImpl(ctx: *http.RequestCtx, comptime is_resumable: bool, resumable: if 
     const ur = updated orelse {
         return ApiError.notFound().toResponse(ctx.allocator.a);
     };
-    // Access-rule guard evaluated INSIDE the transaction on the UPDATED row:
-    // a denial rolls the UPDATE back. A guard miss maps to 404.
-    if (decision == .check) {
-        const guard = (try policy.compilePredicate(ctx.allocator.a, w, col, .update, &rctx)).?;
-        if (!try records.guardPasses(ctx.allocator.a, w, col, rid, guard)) {
-            return ApiError.notFound().toResponse(ctx.allocator.a);
-        }
-    }
+    // The same guard on the UPDATED row: a denial rolls the UPDATE back. A miss maps to 404.
+    if (guard) |g| if (!try records.guardPasses(ctx.allocator.a, w, col, rid, g))
+        return ApiError.notFound().toResponse(ctx.allocator.a);
     // Password changed ⇒ applyUpdate rotated `tokenKey` (every outstanding token dies in
     // BOTH session modes). Table mode additionally purges the target's `_sessions` rows
     // INSIDE the txn so no zombie rows outlive the rotation until GC.
@@ -2319,7 +2350,7 @@ test "pg: upload schema checks lock metadata until commit" {
     // alone cannot protect a record snapshot from a second record writer.
     try first.exec("INSERT INTO uploads (id) VALUES ('row_lock');");
     try first.beginImmediate();
-    try lockUploadRecord(a, &first, col, "row_lock");
+    try lockRecord(a, &first, col, "row_lock");
     try std.testing.expectError(error.ExecFailed, other.exec("UPDATE uploads SET photo='other.txt' WHERE id='row_lock';"));
     try first.commit();
     try other.exec("UPDATE uploads SET photo='other.txt' WHERE id='row_lock';");
@@ -3969,4 +4000,230 @@ test "F1 PATCH+password: minPasswordLength=0 still gates an empty-string passwor
     try std.testing.expectEqual(@as(u16, 200), res2.status);
     try std.testing.expect(!std.mem.eql(u8, before_hash, try env.passwordHash(rid)));
     try std.testing.expect(!std.mem.eql(u8, before_tk, try env.tokenKey(rid)));
+}
+
+// ---- An update is authorized on the stored row, then on the updated row ----
+
+/// F1Env plus a `notes` collection under one update rule/ability, two users ("u1" owns "n1") and a
+/// before_update counter.
+const StoredRowEnv = struct {
+    env: *F1Env,
+    owner_id: []const u8,
+    other_id: []const u8,
+    owner_token: []const u8,
+    other_token: []const u8,
+
+    var hook_calls: usize = 0;
+    const dispatch = events.Dispatch{ .record = events.buildRecordDispatcher(.{ .notes = .{ .beforeUpdate = count } }) };
+    fn count(_: *Ctx, ev: *events.RecordEvent) anyerror!void {
+        if (ev.phase == .before_update) hook_calls += 1;
+    }
+
+    fn init(update_rule: ?[]const u8, options: schema.CollectionOptions) !StoredRowEnv {
+        const env = try F1Env.init(&dispatch);
+        errdefer env.deinit();
+        const a = env.arena.allocator();
+        const owner_id = try env.createUser("u1@x.io", "password123");
+        const other_id = try env.createUser("u2@x.io", "password123");
+        {
+            const w = env.pool.acquireWriter();
+            defer env.pool.releaseWriter();
+            _ = try collections.create(a, std.testing.io, w, .{
+                .id = "",
+                .name = "notes",
+                .fields = &.{
+                    .{ .id = "f1", .name = "title", .options = .{ .text = .{} } },
+                    .{ .id = "f2", .name = "owner", .options = .{ .text = .{} } },
+                    .{ .id = "f3", .name = "editor", .options = .{ .text = .{} } },
+                    .{ .id = "f4", .name = "docs", .options = .{ .file = .{ .maxSelect = 2 } } },
+                },
+                .viewRule = "@public",
+                .updateRule = update_rule,
+                .options = options,
+            });
+            var ins = try w.prepare("INSERT INTO notes (id,created,updated,title,owner,docs) VALUES ('n1','t','t','secret',?1,'[\"a.txt\",\"b.txt\"]');");
+            defer ins.finalize();
+            try ins.bindText(1, owner_id);
+            _ = try ins.step();
+        }
+        hook_calls = 0;
+        return .{ .env = env, .owner_id = owner_id, .other_id = other_id, .owner_token = try env.mintOwnerBearer(owner_id), .other_token = try env.mintOwnerBearer(other_id) };
+    }
+
+    fn patch(self: StoredRowEnv, bearer: []const u8, rid: []const u8, body: []const u8) !http.Response {
+        const params = [_]http.Param{ .{ .key = "col", .value = "notes" }, .{ .key = "id", .value = rid } };
+        var ctx = http.RequestCtx{ .method = .PATCH, .path = "/", .body = body, .allocator = RequestArena.from(&self.env.arena), .app = &self.env.app, .params = &params, .authorization = bearer };
+        return update(&ctx);
+    }
+
+    fn owned(self: StoredRowEnv, comptime field: []const u8, value: []const u8) ![]const u8 {
+        return self.env.arena.allocator().print("{{\"" ++ field ++ "\":\"{s}\"}}", .{value});
+    }
+
+    fn column(self: StoredRowEnv, comptime field: []const u8) ![]const u8 {
+        var r = try self.env.pool.acquireReader();
+        defer self.env.pool.releaseReader(&r);
+        var st = try r.prepare("SELECT " ++ field ++ " FROM notes WHERE id='n1';");
+        defer st.finalize();
+        _ = try st.step();
+        return self.env.arena.allocator().dupe(u8, st.columnText(0));
+    }
+
+    /// `body` on n1 is answered exactly like `body` on an id that does not exist, runs no hook and
+    /// changes nothing.
+    fn expectRefusedLikeMissing(self: StoredRowEnv, bearer: []const u8, body: []const u8) !void {
+        const calls = hook_calls;
+        const refused = try self.patch(bearer, "n1", body);
+        const missing = try self.patch(bearer, "nope", body);
+        try std.testing.expectEqual(missing.status, refused.status);
+        try std.testing.expectEqualStrings(missing.body, refused.body);
+        try std.testing.expect(refused.status >= 400);
+        try std.testing.expectEqual(calls, hook_calls);
+        try std.testing.expectEqualStrings(self.owner_id, try self.column("owner"));
+        try std.testing.expectEqualStrings("secret", try self.column("title"));
+    }
+};
+
+test "update: values in the body cannot satisfy the rule for the stored row" {
+    const t = try StoredRowEnv.init("owner = @request.auth.id", .{});
+    defer t.env.deinit();
+
+    try t.expectRefusedLikeMissing(t.other_token, try t.owned("owner", t.other_id));
+    try t.expectRefusedLikeMissing(t.other_token, "{\"title\":\"x\"}");
+    try t.expectRefusedLikeMissing("", "{\"owner\":\"\"}");
+    // A refused caller learns nothing about the row from a bad body either.
+    for ([_][]const u8{ "{", "[]", "7", "{\"title\":5}", "{\"docs\":[\"a.txt\"]}", "{\"docs\":7}" }) |body|
+        try t.expectRefusedLikeMissing(t.other_token, body);
+
+    // The owner is unaffected, and still may not name somebody else.
+    try std.testing.expectEqual(@as(u16, 404), (try t.patch(t.owner_token, "n1", try t.owned("owner", t.other_id))).status);
+    try std.testing.expectEqualStrings(t.owner_id, try t.column("owner"));
+    try std.testing.expectEqual(@as(u16, 400), (try t.patch(t.owner_token, "n1", "[]")).status);
+    try std.testing.expectEqual(@as(u16, 200), (try t.patch(t.owner_token, "n1", "{\"title\":\"mine\"}")).status);
+    // A superuser bypasses the rule on both rows.
+    const su = try t.env.mintSuperuserBearer();
+    try std.testing.expectEqual(@as(u16, 200), (try t.patch(su, "n1", try t.owned("owner", t.other_id))).status);
+    try std.testing.expectEqual(@as(u16, 200), (try t.patch(t.other_token, "n1", "{\"title\":\"theirs\"}")).status);
+}
+
+test "update: a record can be given away when the rule accepts the updated row" {
+    const t = try StoredRowEnv.init("owner = @request.auth.id || editor = @request.auth.id", .{});
+    defer t.env.deinit();
+    const a = t.env.arena.allocator();
+    try t.expectRefusedLikeMissing(t.other_token, try t.owned("editor", t.other_id));
+    const give = try a.print("{{\"owner\":\"{s}\",\"editor\":\"{s}\"}}", .{ t.other_id, t.owner_id });
+    try std.testing.expectEqual(@as(u16, 200), (try t.patch(t.owner_token, "n1", give)).status);
+    try std.testing.expectEqualStrings(t.other_id, try t.column("owner"));
+}
+
+test "update: an unowned record is claimed only by a rule that says so" {
+    const t = try StoredRowEnv.init("@request.auth.id = owner || (owner = \"\" && @request.auth.id != \"\")", .{});
+    defer t.env.deinit();
+    try t.expectRefusedLikeMissing(t.other_token, try t.owned("owner", t.other_id));
+    const su = try t.env.mintSuperuserBearer();
+    try std.testing.expectEqual(@as(u16, 200), (try t.patch(su, "n1", "{\"owner\":\"\"}")).status);
+    try std.testing.expectEqual(@as(u16, 404), (try t.patch("", "n1", "{\"title\":\"x\"}")).status);
+    try std.testing.expectEqual(@as(u16, 200), (try t.patch(t.other_token, "n1", try t.owned("owner", t.other_id))).status);
+    try std.testing.expectEqual(@as(u16, 404), (try t.patch(t.owner_token, "n1", try t.owned("owner", t.owner_id))).status);
+}
+
+test "update: @request.data is the request body in both checks" {
+    const t = try StoredRowEnv.init("@request.data.title = \"ok\" && owner = @request.auth.id", .{});
+    defer t.env.deinit();
+    try std.testing.expectEqual(@as(u16, 404), (try t.patch(t.owner_token, "n1", "{\"title\":\"no\"}")).status);
+    try std.testing.expectEqual(@as(u16, 200), (try t.patch(t.owner_token, "n1", "{\"title\":\"ok\"}")).status);
+}
+
+test "update: an ability must hold on the stored row, not only on the updated one" {
+    const editor: @import("../authz/abilities.zig").Ability = .{ .relationship = .{ .via = "owner" } };
+    const t = try StoredRowEnv.init("@public", .{ .abilities = .{ .update = editor } });
+    defer t.env.deinit();
+    t.env.app.tenancy = .{ .enabled = true, .resolver = .header, .auth_collection = "users" };
+    {
+        // other_id is a member of account "accB"; the row belongs to the account named by owner_id's id.
+        const w = t.env.pool.acquireWriter();
+        defer t.env.pool.releaseWriter();
+        var ins = try w.prepare("INSERT INTO _memberships (id,created,updated,account,user_collection,user,role,status) VALUES ('m1','','',?1,'users',?2,'owner','active'),('m2','','','accB','users',?3,'owner','active');");
+        defer ins.finalize();
+        try ins.bindText(1, t.owner_id);
+        try ins.bindText(2, t.owner_id);
+        try ins.bindText(3, t.other_id);
+        _ = try ins.step();
+    }
+    try t.expectRefusedLikeMissing(t.other_token, "{\"owner\":\"accB\"}");
+    try std.testing.expectEqual(@as(u16, 200), (try t.patch(t.owner_token, "n1", "{\"title\":\"mine\"}")).status);
+}
+
+test "update: an upload refused by the rule does not report the stored file count" {
+    const t = try StoredRowEnv.init("owner = @request.auth.id", .{});
+    defer t.env.deinit();
+    const files = [_]http.UploadedFile{.{ .field = "docs", .filename = "c.txt", .mimetype = "text/plain", .bytes = "c" }};
+    var status: [3]u16 = undefined;
+    for ([_][2][]const u8{ .{ t.other_token, "n1" }, .{ t.other_token, "nope" }, .{ t.owner_token, "n1" } }, &status) |c, *s| {
+        const params = [_]http.Param{ .{ .key = "col", .value = "notes" }, .{ .key = "id", .value = c[1] } };
+        var ctx = http.RequestCtx{ .method = .PATCH, .path = "/", .body = "", .allocator = RequestArena.from(&t.env.arena), .app = &t.env.app, .params = &params, .authorization = c[0], .content_type = "multipart/form-data; boundary=x", .form_fields = .{ .object = .empty }, .files = &files };
+        s.* = (try update(&ctx)).status;
+    }
+    try std.testing.expectEqualSlices(u16, &.{ 404, 404, 400 }, &status);
+}
+
+test "pg: update holds the stored row from its rule check to its write" {
+    if (!@import("build_options").postgres) return error.SkipZigTest;
+    const url = std.testing.environ.getPosix("ZIGBASE_PG_TEST_URL") orelse return error.SkipZigTest;
+    const T = struct {
+        var other: ?*db.Db = null;
+        var locked_out: ?bool = null;
+        const dispatch = events.Dispatch{ .record = events.buildRecordDispatcher(.{ .notes = .{ .beforeUpdate = writeFromAnotherConnection } }) };
+        // Runs after the check of the stored row and before the UPDATE.
+        fn writeFromAnotherConnection(_: *Ctx, _: *events.RecordEvent) anyerror!void {
+            locked_out = if (other.?.exec("UPDATE notes SET owner='b' WHERE id='n1';")) |_| false else |_| true;
+        }
+    };
+    const sa = std.testing.allocator;
+    var other = try db.Db.openPostgres(sa, std.testing.io, url);
+    defer other.close();
+    try other.exec("CREATE SCHEMA zb_update_row_lock;");
+    defer other.exec("DROP SCHEMA zb_update_row_lock CASCADE;") catch |err|
+        std.log.err("update row lock test cleanup failed: {s}", .{@errorName(err)});
+    var pool = try db.Pool.init(sa, std.testing.io, url);
+    defer pool.deinit();
+    var arena = std.heap.ArenaAllocator.init(sa);
+    defer arena.deinit();
+    {
+        const w = pool.acquireWriter();
+        defer pool.releaseWriter();
+        try w.exec("SET search_path TO zb_update_row_lock;");
+        try migrations.run(w);
+        if (comptime @import("build_options").durable_realtime) try @import("../realtime/durable.zig").initialize(sa, std.testing.io, w);
+        _ = try collections.create(arena.allocator(), std.testing.io, w, .{
+            .id = "",
+            .name = "notes",
+            .fields = &.{
+                .{ .id = "f1", .name = "title", .options = .{ .text = .{} } },
+                .{ .id = "f2", .name = "owner", .options = .{ .text = .{} } },
+            },
+            .updateRule = "owner = \"a\"",
+        });
+        try w.exec("INSERT INTO notes (id,title,owner) VALUES ('n1','secret','a');");
+    }
+    {
+        var r = try pool.acquireReader(); // kept by the pool; the handler resolves the collection on it
+        defer pool.releaseReader(&r);
+        try r.exec("SET search_path TO zb_update_row_lock;");
+    }
+    try other.exec("SET search_path TO zb_update_row_lock;");
+    try other.exec("SET lock_timeout = '100ms';");
+    T.other = &other;
+    T.locked_out = null;
+    defer T.other = null;
+
+    var app = app_mod.App{ .allocator = sa, .io = std.testing.io, .pool = &pool, .dispatch = &T.dispatch };
+    const params = [_]http.Param{ .{ .key = "col", .value = "notes" }, .{ .key = "id", .value = "n1" } };
+    var ctx = http.RequestCtx{ .method = .PATCH, .path = "/", .body = "{\"title\":\"x\"}", .allocator = RequestArena.from(&arena), .app = &app, .params = &params };
+    try std.testing.expectEqual(@as(u16, 200), (try update(&ctx)).status);
+    try std.testing.expectEqual(@as(?bool, true), T.locked_out);
+
+    // The lock ends with the request.
+    try other.exec("UPDATE notes SET owner='b' WHERE id='n1';");
+    try std.testing.expectEqual(@as(u16, 404), (try update(&ctx)).status);
 }

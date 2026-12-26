@@ -35,7 +35,8 @@ id-preservation is import-only (the HTTP/route/hook create path still always gen
 ignores any client-supplied one). The JWT implementation is header-pinned to HS256, verifies signatures in
 constant time, and enforces `exp`. argon2id uses sane parameters. Password verify, CSRF, and
 login-timing are all handled carefully. **No SQL-injection or auth-bypass was found in stock
-ZigBase.**
+ZigBase** by the original audit; F20, found later, is an authorization bypass on record updates in
+every release up to 0.14.0.
 
 The real exposure is at the **outbound and extension boundaries**: an unsanitized email-header
 path (fixed here), an email field that accepted arbitrary control characters (fixed here), and a
@@ -68,6 +69,7 @@ collection (with a prominent startup warning for every one).
 | F17 | File `?token=` accepted full `.auth` session tokens (session tokens in URLs) | Info-leak / hardening | Low | A | Low (session token exposed via logs/Referer if used in a URL) | **Fixed** |
 | F18 | Runtime API accepted an invalid/dangling `tenant_field`, scoping then fails open | Authz / Tenancy | Med | A | Low (superuser misconfig → cross-tenant leak to non-superusers) | **Fixed** |
 | F19 | Relation validation ignored the target's tenant scope: id-existence oracle + cross-tenant cascade on delete | Authz / Tenancy | Med | A | Low (needs an already-leaked id; ids are 15 CSPRNG base36 chars) | **Fixed** |
+| F20 | Updates were authorized only on the updated record, so the request could supply the owner, account or state the rule asks for | Authz | **High** | A+B | Moderate (needs a record id, 15 CSPRNG base36 chars; mostly also a signed-in account) | **Fixed** |
 
 Items deliberately re-assessed as **not exploitable**: rule **parse errors fail *closed*** (a
 malformed rule yields a 500, the write is never committed — see F3 notes); `expand` **does** re-apply the
@@ -520,6 +522,12 @@ The framework invites custom rules, hooks, routes, and plugins. The sharp edges:
    normalization (`src/datetime.zig`) so mixed formats compare correctly and garbage values
    are rejected. `url` validation remains minimal.
    *Guardrail:* document the exact guarantees.
+7. **An update rule admits a caller to every field.** `@request.auth.id = owner ||
+   @request.auth.id = editor` lets an editor write `owner` too. The rule is checked on the stored
+   and on the updated record (F20), but it does not limit which fields change in between.
+   *Guardrail:* let the rule refuse a new value for the field, or a `beforeUpdate` hook where the
+   field is a bool, number, json, file or multi-value field
+   ([recipe](recipes.md#edit-only-your-own-records)).
 
 ---
 
@@ -547,6 +555,10 @@ operator responsibilities.
       **`"@public"`** sentinel is "public to the entire internet" — confirm each one is intended
       (ZigBase logs a startup warning for every `@public` rule). A blank rule (`null`/`""`) is
       Locked to superusers (F3).
+- [ ] **If the deployment ever ran 0.14.0 or earlier**, look at who owns what: in collections whose
+      update rule or ability reads a field of the record, records may have been changed by callers
+      without access, or have changed hands (F20). ZigBase keeps no history of field values; compare
+      with a backup, starting from records whose `updated` is unexpected.
 - [x] **Static symlink escapes — now refused** (served files are canonicalized and must remain
       within the static root) (F10). Planting such a symlink is no longer a leak.
 - [ ] **S3 presigned-redirect serving is opt-in and off by default.** Enabling
@@ -952,3 +964,57 @@ active account, a member switching accounts, re-sending a stored link, the super
 doctor finding, and a failed doctor scan that skips only its own check; and
 `test_keyed_relation_to_another_account_answers_like_a_missing_id` in
 `tests/admin/test_rest_idempotency.py` for the `Idempotency-Key` write path.
+
+### F20 — Updates were authorized only on the updated record (FIXED)
+
+**Affects** every release up to and including 0.14.0. Upgrade to 0.15.0.
+
+**Where.** `src/api/records.zig` (`updateImpl`).
+
+**Description.** A `PATCH` evaluated the update rule and the ability once, inside the write
+transaction, on the row the `UPDATE` had just produced. The stored row was never asked. A predicate
+over the record's own columns could therefore be met by a value in the request body, and a caller
+who knew a record's id could change it, take it over and, from the response, read it, without
+having access to it.
+
+Who has to act: every app in which an update rule or an ability reads a column that a request can
+write. Four cases are easy to overlook:
+
+- **Any such column, not only an owner**: `@request.auth.id = owner`, `@request.auth.id = note.owner`
+  (through the relation `note`), an ability with `.via = "account"`, and also `status = "draft"`,
+  under which a published record could be rewritten by a request that set `status` to `draft`.
+- **Anonymous callers**, where the rule does not ask who is calling. Otherwise the caller needed an
+  account, and for an ability a membership with the required role in some account.
+- **Collections with a `tenant_field`**: the tenant scope was checked on the stored row, the rule and
+  the ability were not. One member of an account could take the record of another.
+- **`beforeUpdate` hooks that write the caller into the owner field**: the updated row then met the
+  rule whatever the body said.
+
+JSON bodies and multipart forms without a file were affected in every release, multipart forms with a
+file up to 0.13.0. Ids are 15 random base36 characters from the OS CSPRNG, so an id had to be shown to
+the caller, by a list, a relation or a link, rather than guessed.
+
+Not affected: requests with an `Idempotency-Key`; rules that read no writable column (`@public`,
+`@request.auth.role = "admin"`, `@request.auth.id = id`); locked rules; creates, reads and deletes.
+
+**Fix.** The guard (rule, ability, tenant scope) is compiled once and must accept the stored row,
+before any hook runs, and the updated row, before commit. On PostgreSQL the row is locked from the
+first check to the write; SQLite has one writer. `@request.data.*` is the request body in both
+checks. A refusal is the `404` of an unknown id, and errors about the fields or files in the body
+are returned only once the stored row is accepted, so they no longer confirm that a record exists.
+Rules that only the request's own values met now refuse the request; the
+[recipes](recipes.md#let-callers-claim-join-hand-over-or-reopen-a-record) say what to use instead.
+
+**Residual.**
+
+- **Records that changed hands** before the upgrade stay as they are; nothing detects them.
+- **Rows read through a relation** (`note.owner`) are not locked on PostgreSQL: a concurrent change
+  of the related row can fall between the check and the commit.
+- **A locked update rule** answers `403` for a record that exists and `404` for one that does not.
+
+Regression tests in `src/api/records.zig`: "update: values in the body cannot satisfy the rule for
+the stored row", "update: a record can be given away when the rule accepts the updated row", "update:
+an unowned record is claimed only by a rule that says so", "update: @request.data is the request body
+in both checks", "update: an ability must hold on the stored row, not only on the updated one",
+"update: an upload refused by the rule does not report the stored file count", "pg: update holds the
+stored row from its rule check to its write". Over HTTP: `tests/admin/test_relation_tenant_scope.py`.

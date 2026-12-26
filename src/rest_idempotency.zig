@@ -87,7 +87,11 @@ fn Implementation(comptime config: anytype) type {
                 .check => {
                     // Deleted rows cannot prove a current row predicate on replay.
                     if (s.action == .delete) return error.UnsupportedDeletePolicy;
-                    if (s.action == .update and !try policy.authorizes(s.ctx.allocator.a, conn, s.col, .update, s.rid, &s.rctx)) return error.NotFound;
+                    if (s.action == .update) {
+                        // Locked, so the row accepted here is the row `mutate` updates.
+                        try api.lockRecord(s.ctx.allocator.a, conn, s.col, s.rid);
+                        if (!try policy.authorizes(s.ctx.allocator.a, conn, s.col, .update, s.rid, &s.rctx)) return error.NotFound;
+                    }
                 },
             }
             if (s.rctx.tenancy_enabled and !s.rctx.is_superuser and s.col.options.tenant_field != null and s.rctx.account_id.len == 0) return error.Forbidden;

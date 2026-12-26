@@ -106,5 +106,5 @@ through private reporting — the advisory is already public.
 ## Further reading
 
 - [`docs/security-audit.md`](docs/security-audit.md) — the full threat model, every past finding
-  (F1–F18) with its fix, a footgun list for integrators, and a hardening checklist for operators.
+  (F1–F20) with its fix, a footgun list for integrators, and a hardening checklist for operators.
 - [`KNOWN_LIMITATIONS.md`](KNOWN_LIMITATIONS.md) — current known gaps and accepted trade-offs.

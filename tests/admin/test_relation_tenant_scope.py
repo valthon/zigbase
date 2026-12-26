@@ -378,14 +378,24 @@ def test_unreadable_source_stored_relation_is_not_an_existence_oracle(app, field
     assert code == 200, col
     code, body = call(base, "PATCH", "/api/collections/rc_tasks",
                       {**col, "fields": col["schema"], "viewRule": view_rule,
-                       "updateRule": 'title = "updatable"'}, admin)
+                       "updateRule": 'title = "private"'}, admin)
     assert code == 200, body
     code, body = call(base, "GET", f"/api/collections/rc_tasks/records/{task['id']}",
                       token=a[0], headers=a[1])
     assert code == 404, body
-    # A guessed stored id must fail validation just like every other out-of-scope id,
-    # before the expression-based update guard. PATCH data must not grant GET access.
+    # The update rule accepts the stored row, not the updated one. A guessed stored id must fail
+    # validation just like every other out-of-scope id, before the guard on the updated row.
+    # PATCH data must not grant GET access.
     guessed = _patch(base, a, "rc_tasks", task["id"], {field: value(foreign), "title": "grant"})
     _not_found(guessed, field)
     for rid in (another, NEVER_MINTED):
         assert guessed == _patch(base, a, "rc_tasks", task["id"], {field: value(rid), "title": "grant"})
+    # When the update rule refuses the stored row, every id gets the 404 of an unknown record.
+    code, body = call(base, "PATCH", "/api/collections/rc_tasks",
+                      {**col, "fields": col["schema"], "viewRule": view_rule,
+                       "updateRule": 'title = "updatable"'}, admin)
+    assert code == 200, body
+    for rid in (foreign, another, NEVER_MINTED):
+        refused = _patch(base, a, "rc_tasks", task["id"], {field: value(rid), "title": "updatable"})
+        assert refused[0] == 404, refused
+        assert refused == _patch(base, a, "rc_tasks", NEVER_MINTED, {field: value(rid), "title": "updatable"})
