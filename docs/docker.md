@@ -141,7 +141,7 @@ is **not** an HTTP readiness check. Prefer an orchestrator-native HTTP probe aga
 ## Tags
 
 - `latest` — newest tagged release.
-- `X.Y.Z` — an exact release, e.g. `ghcr.io/valthon/zigbase:0.9.0`.
+- `X.Y.Z` — an exact release, e.g. `ghcr.io/valthon/zigbase:0.15.0`.
 - `X.Y` / `X` — rolling aliases that track the newest patch/minor within that line.
 
 Pin to `X.Y.Z` for reproducible deployments. Images are published to `ghcr.io/valthon/zigbase`
