@@ -958,23 +958,25 @@ pub fn delete(ctx: *http.RequestCtx) anyerror!http.Response {
     defer if (txn_open) w.rollback() catch |err| std.log.err("record delete rollback failed: {s}", .{@errorName(err)});
     const existing = (try records.get(ctx.allocator.a, w, col, rid)) orelse return ApiError.notFound().toResponse(ctx.allocator.a);
     const rctx = buildContext(ctx, w, null);
-    // Gate FIRST (pre-delete authorization): the deleteRule is checked against the live
-    // row before the transaction opens — unchanged semantics.
-    switch (policy.decide(col, .delete, &rctx)) {
-        .deny_locked => return forbidden(ctx),
-        .allow => {},
-        .check => if (!try policy.authorizes(ctx.allocator.a, w, col, .delete, rid, &rctx)) return ApiError.notFound().toResponse(ctx.allocator.a),
-    }
+    const decision = policy.decide(col, .delete, &rctx);
+    if (decision == .deny_locked) return forbidden(ctx);
 
     // A2 KEYSTONE: one transaction spanning the before-hook, the DELETE, and the auth
     // _externalAuths cleanup, so a before-hook side-write + the delete commit atomically
     // and a hook error rolls the whole thing back (see create() for the rollback rationale).
     try w.beginImmediate();
     txn_open = true;
+    // Gate FIRST, before any hook: the deleteRule is checked under the row lock, so the row it
+    // accepts is the row that is deleted.
+    if (decision == .check) {
+        try lockRecord(ctx.allocator.a, w, col, rid);
+        if (!try policy.authorizes(ctx.allocator.a, w, col, .delete, rid, &rctx)) return ApiError.notFound().toResponse(ctx.allocator.a);
+    }
     if (app.files.cleanup != null and hasFileFields(col) and !try lockCleanupSnapshot(ctx.allocator.a, w, col, rid, existing))
         return ApiError.conflict("Record changed before mutation; reload and retry.").toResponse(ctx.allocator.a);
 
-    var ex_mut = existing;
+    // Waiting for the lock can outlast another writer's change: hooks see the authorized row.
+    var ex_mut = if (decision == .check) (try records.get(ctx.allocator.a, w, col, rid)) orelse return ApiError.notFound().toResponse(ctx.allocator.a) else existing;
     if (try emitBeforeRecord(ctx, &rctx, w, col.name, &ex_mut, .before_delete)) |rejection| {
         hook_error.capture(rejection, rctx);
         return rejection.response;
@@ -4226,4 +4228,99 @@ test "pg: update holds the stored row from its rule check to its write" {
     // The lock ends with the request.
     try other.exec("UPDATE notes SET owner='b' WHERE id='n1';");
     try std.testing.expectEqual(@as(u16, 404), (try update(&ctx)).status);
+}
+
+test "pg: delete checks its rule and runs its hook on the row it deletes" {
+    if (!@import("build_options").postgres) return error.SkipZigTest;
+    const url = std.testing.environ.getPosix("ZIGBASE_PG_TEST_URL") orelse return error.SkipZigTest;
+    const T = struct {
+        var hook_calls: usize = 0;
+        var hook_saw_new_title = false;
+        const dispatch = events.Dispatch{ .record = events.buildRecordDispatcher(.{ .notes = .{ .beforeDelete = look } }) };
+        fn look(_: *Ctx, ev: *events.RecordEvent) anyerror!void {
+            hook_calls += 1;
+            hook_saw_new_title = std.mem.eql(u8, ev.record.object.get("title").?.string, "new");
+        }
+
+        ctx: *http.RequestCtx,
+        status: anyerror!u16 = error.NotRun,
+        fn run(self: *@This()) void {
+            self.status = if (delete(self.ctx)) |res| res.status else |err| err;
+        }
+    };
+    const sa = std.testing.allocator;
+    var other = try db.Db.openPostgres(sa, std.testing.io, url);
+    defer other.close();
+    try other.exec("CREATE SCHEMA zb_delete_row_lock;");
+    defer other.exec("DROP SCHEMA zb_delete_row_lock CASCADE;") catch |err|
+        std.log.err("delete row lock test cleanup failed: {s}", .{@errorName(err)});
+    var pool = try db.Pool.init(sa, std.testing.io, url);
+    defer pool.deinit();
+    var arena = std.heap.ArenaAllocator.init(sa);
+    defer arena.deinit();
+    {
+        const w = pool.acquireWriter();
+        defer pool.releaseWriter();
+        try w.exec("SET search_path TO zb_delete_row_lock;");
+        try migrations.run(w);
+        if (comptime @import("build_options").durable_realtime) try @import("../realtime/durable.zig").initialize(sa, std.testing.io, w);
+        _ = try collections.create(arena.allocator(), std.testing.io, w, .{
+            .id = "",
+            .name = "notes",
+            .fields = &.{
+                .{ .id = "f1", .name = "title", .options = .{ .text = .{} } },
+                .{ .id = "f2", .name = "owner", .options = .{ .text = .{} } },
+            },
+            .deleteRule = "owner = \"a\"",
+        });
+        try w.exec("INSERT INTO notes (id,title,owner) VALUES ('n1','old','a');");
+    }
+    try other.exec("SET search_path TO zb_delete_row_lock;");
+    try other.exec("SET lock_timeout = '5s';");
+    T.hook_calls = 0;
+    T.hook_saw_new_title = false;
+
+    var app = app_mod.App{ .allocator = sa, .io = std.testing.io, .pool = &pool, .dispatch = &T.dispatch };
+    const params = [_]http.Param{ .{ .key = "col", .value = "notes" }, .{ .key = "id", .value = "n1" } };
+    var ctx = http.RequestCtx{ .method = .DELETE, .path = "/", .allocator = RequestArena.from(&arena), .app = &app, .params = &params };
+
+    // The request meets the row while another session changes it, and waits for that session.
+    const Case = struct { change: [:0]const u8, status: u16, hook_calls: usize };
+    for ([_]Case{
+        .{ .change = "UPDATE notes SET owner='b' WHERE id='n1';", .status = 404, .hook_calls = 0 },
+        .{ .change = "UPDATE notes SET owner='a', title='new' WHERE id='n1';", .status = 204, .hook_calls = 1 },
+    }) |case| {
+        try other.begin();
+        errdefer if (other.inTransaction()) other.rollback() catch {};
+        // Not blocked: the request before this one left no lock behind.
+        try other.exec(case.change);
+        var request_run = T{ .ctx = &ctx };
+        const thread = try std.Thread.spawn(.{}, T.run, .{&request_run});
+        var waited = false;
+        {
+            defer thread.join();
+            // The request goes on once `other` ends its transaction, also when a check below fails.
+            defer if (other.inTransaction()) other.rollback() catch {};
+            for (0..1000) |_| {
+                var waiting = try other.prepare("SELECT count(*) FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid));");
+                defer waiting.finalize();
+                try std.testing.expect(try waiting.step());
+                waited = waiting.columnInt(0) > 0;
+                if (waited) break;
+                try other.exec("SELECT pg_sleep(0.005);");
+            }
+            try other.commit();
+        }
+        try std.testing.expect(waited);
+        try std.testing.expectEqual(case.status, try request_run.status);
+        try std.testing.expectEqual(case.hook_calls, T.hook_calls);
+        const w = pool.acquireWriter();
+        defer pool.releaseWriter();
+        try std.testing.expect(!w.inTransaction());
+        var left = try w.prepare("SELECT count(*) FROM notes;");
+        defer left.finalize();
+        try std.testing.expect(try left.step());
+        try std.testing.expectEqual(@as(i64, if (case.status == 404) 1 else 0), left.columnInt(0));
+    }
+    try std.testing.expect(T.hook_saw_new_title);
 }
