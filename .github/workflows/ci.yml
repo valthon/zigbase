@@ -606,7 +606,7 @@ jobs:
       - name: Install deterministic test dependencies
         run: mise exec python@3.13 -- python -m pip install --quiet pytest ruff==0.17.8
       - name: Pull pinned Genesis deployment image
-        run: docker pull ghcr.io/valthon/zigbase:0.13.0
+        run: docker pull ghcr.io/valthon/zigbase:0.15.0
       - name: Python lint for migration and evaluation tooling
         # The pinned Zigapagos browser journey is eval input rather than repository-authored
         # Python, and the live grader executes it against Chromium.

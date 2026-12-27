@@ -57,7 +57,7 @@ def compose_config():
     return {
         "services": {
             "zigbase": {
-                "image": "ghcr.io/valthon/zigbase:0.13.0",
+                "image": "ghcr.io/valthon/zigbase:0.15.0",
                 "environment": {
                     "ZIGBASE_PUBLIC_URL": "https://gear.example.com",
                     "ZIGBASE_SMTP_HOST": "smtp.example.com",

@@ -273,7 +273,7 @@ ZIGBASE_DOCKER_EVAL_TEST=1 \
   python3 -m pytest tests/agent_evals/test_genesis_docker.py -q
 ```
 
-The live Docker test uses the pinned `ghcr.io/valthon/zigbase:0.13.0` image, a unique Compose
+The live Docker test uses the pinned `ghcr.io/valthon/zigbase:0.15.0` image, a unique Compose
 project, a random loopback port, and `down -v --remove-orphans` in every path. It requires access to
 a local Docker daemon. PocketBase grader tests use deterministic positive and one-failure-per-grade
 fixtures; a real PocketBase agent run supplies the migration-specific deployment for live grading.
