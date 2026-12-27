@@ -31,7 +31,10 @@ const App = zigbase.App(.{
                 .{ .name = "title",   .type = .text },
                 .{ .name = "account", .type = .relation, .target = "_accounts" }, // owning account
             },
-            .rules = .{ .list = "@public", .view = "@public" },
+            // A rule left out is locked, and a locked rule denies before the ability is asked.
+            // With the abilities below, "@public" opens an action to qualifying members only.
+            .rules = .{ .list = "@public", .view = "@public", .create = "@public",
+                        .update = "@public", .delete = "@public" },
         },
     },
     // A row of `projects` is authorized when the principal holds a membership (role ≥ floor) of the
@@ -60,6 +63,12 @@ includes view/create/update/delete, `expand`, realtime delivery, and the bulk **
 an ability forces a per-row check even when the access rule alone would allow everything, so a
 `.rules.list = "@public"` collection with a view ability returns the **ability-narrowed** set (HTTP
 200), not every row and not a 400.
+
+An **update** must satisfy the ability twice: on the row as it is stored, and as the update leaves
+it. Moving a project to another account therefore takes the `editor` role in both accounts. To let
+somebody move one without that, use a custom route; to keep records in their account, let the
+update rule refuse a new `account`, a relation with one value
+([recipes](./recipes.md#edit-only-your-own-records)).
 
 **Fail closed.** No qualifying membership resolves to the constant-false predicate, denying the
 row — never SQLite's invalid `IN ()`. A locked rule (`null`/`""`) still denies first. Account ids

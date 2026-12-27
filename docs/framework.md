@@ -363,7 +363,8 @@ Need the app itself (e.g. `app.allocator`, `app.io`)? Use the hook's `ctx.app`
 - **`before*` hooks** may MUTATE `ev.record` and may return an error to REJECT
   the write (explicit supported `ctx.fail` statuses and `ctx.invalid` details
   are preserved; other errors return generic `400`). Early locked-rule and tenant gates
-  run first; conditional create/update predicates are checked in the write
+  run first, and so does an update's or delete's conditional predicate on the stored
+  record. The conditional predicate on the created or updated record is checked in the write
   transaction after the hook. A later denial rolls back its database side-writes.
   A before-hook is not proof of final authorization: keep external side effects
   in after-hooks, where they run only after commit.
@@ -4031,7 +4032,9 @@ const App = zigbase.App(.{
                 .{ .name = "title",   .type = .text },
                 .{ .name = "account", .type = .relation, .target = "_accounts" }, // owning account
             },
-            .rules = .{ .list = "@public", .view = "@public" },
+            // A rule left out is locked, and a locked rule denies before the ability is asked.
+            .rules = .{ .list = "@public", .view = "@public", .create = "@public",
+                        .update = "@public", .delete = "@public" },
         },
     },
     // A row of `projects` is authorized when the principal holds a membership (role ≥ floor) of the
@@ -4058,7 +4061,8 @@ tenant scope, on **every** chokepoint — view/create/update/delete, `expand`, r
 the bulk **list** endpoint: `WHERE (filter) AND (rule) AND (ability) AND (tenant_field = ?) AND (ttl)`.
 An ability forces a per-row check even when the access rule alone would `allow`, so a
 `.rules.list = "@public"` collection with a view ability returns the **ability-narrowed** set (HTTP
-200) — not every row, and not a 400.
+200) — not every row, and not a 400. An **update** must satisfy the predicate on the row as it is
+stored and again as the update leaves it, so moving a row needs the role in both accounts.
 
 **Fail closed.** No qualifying membership ⇒ the constant-false predicate `0` (the row is denied;
 never SQLite's invalid `IN ()`). A **locked** rule (`null`/`""`) still denies first. Account-ids are
@@ -5016,7 +5020,8 @@ failed. Upload POST returns `409` when the collection definition changed during
 transfer. An upload PATCH rechecks its record snapshot under the write transaction
 (with a PostgreSQL row lock) and returns `409` if another write changed the record
 during upload, or if the collection definition changed. PATCH checks update access
-to the existing row before transfer and to the updated row before commit.
+to the existing row before transfer, and to the existing and the updated row in the
+transaction.
 Reload the record and retry a conflict. A crash between PUT and
 commit can still leave unreferenced bytes; this is not a distributed transaction.
 

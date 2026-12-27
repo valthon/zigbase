@@ -403,7 +403,7 @@ other character is rejected. The bound parameter receives the unescaped value.
 | --- | --- |
 | `@request.auth.collection` | authenticated collection **name**, `""` when anonymous; a pseudo-field, not a stored record field |
 | `@request.auth.<field>` | a field of the authenticated record (e.g. `@request.auth.id`) |
-| `@request.data.<field>` | a field of the incoming request body |
+| `@request.data.<field>` | a string field of the incoming request body; `""` when the field is absent or its value is not a JSON string |
 | `@request.method` | the HTTP method (e.g. `"GET"`) |
 | `@request.account.id` | the active account scope's id (`""` when none); multi-tenancy foundation |
 | `@request.account.role` | the principal's role in the active account (`""` when none) |
@@ -429,7 +429,7 @@ explicit presence test against the empty string: `@request.auth.id != ""` (signe
 in) and `@request.auth.id = ""` (anonymous) keep their literal meaning. A rule
 author's own literal, such as `title ~ ""`, is not an identity value and is
 unaffected. `@request.data.*` and `@request.method` are not identity macros: an
-omitted body field is still the empty string.
+omitted body field, or one whose value is not a JSON string, is still the empty string.
 
 For a superuser the authenticated collection is `_superusers`; ordinary record rules
 are bypassed by superusers, so a collection predicate does not restrict their access.
@@ -644,6 +644,13 @@ Superusers bypass all rules.
 
 - **view / update / delete** on a record that does not exist *or* does not satisfy
   the rule return **404** — this hides record existence.
+- **update** checks the rule on the record as it is stored, before any hook runs, and again
+  on the record as the update leaves it; both must match. Columns read the stored values in
+  the first check and the new values in the second. `@request.data.*` is the request body in
+  both, so a rule over `@request.data.*` alone does not protect the stored record. An error
+  about the fields or files in the body (`400`) is only returned to a caller who may update
+  the record. For claiming, handing over or reopening records see
+  [recipes.md](recipes.md#let-callers-claim-join-hand-over-or-reopen-a-record).
 - **create** denial returns **403**.
 - A **locked** (`null` or `""`) list/view rule denies non-superusers (list returns 403; view
   returns 404).
@@ -1351,8 +1358,9 @@ File-type fields hold uploaded files.
   An upload POST returns `409` if the collection schema changes; upload PATCH
   returns `409` if the record or collection schema changes during
   transfer; reload and retry. Failed requests best-effort clean up uploaded bytes.
-  Upload PATCH requires update permission on the existing row before transfer
-  and checks the rule again on the updated row before commit.
+  Upload PATCH requires update permission on the existing row before transfer;
+  like every PATCH, it checks the rule again in the transaction, on the existing
+  and on the updated row.
 - **Serve:** `GET /api/files/:col/:rec/:name`.
 - **Admin config:** `GET /api/files/config` — **superuser-only**, read-only
   storage backend info for the admin UI: `{ "backend": "local" | "s3", ... }`

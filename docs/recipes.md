@@ -342,6 +342,83 @@ A rule is one of: **Locked** (`null` or `""` — superuser only; the safe defaul
 "deleteRule": "@request.auth.id = owner"
 ```
 
+The update rule must hold twice: on the record as it is stored and on the record as the
+update would leave it. So an owner cannot hand a record to somebody else under this rule,
+and nobody else can put their own id in `owner`.
+
+A caller the rule accepts may change every field. Under
+`@request.auth.id = owner || @request.auth.id = editor` an editor can therefore make
+themselves the owner. Where that is wrong, let the rule refuse a new value:
+
+```jsonc
+"updateRule": "@request.auth.id = owner || (@request.auth.id = editor && owner != \"\" && (@request.data.owner = \"\" || @request.data.owner = owner))"
+```
+
+A field the request does not send reads as `""` in `@request.data`. So an editor may leave
+`owner` out or send it unchanged, and can neither change nor clear it. An owner who is also
+the editor can still hand the record over. Custom routes are not bound by the rule:
+`ctx.records()` can still write `owner`.
+
+The pattern fits `text`, `email`, `url`, `editor` and `date` fields, and a `select` or `relation`
+with one value. A value that is not a JSON string (`false`, `5`, `["x"]`) also reads as `""`, so any
+other field, such as a `bool` `locked`, needs a `beforeUpdate` hook that refuses the request if
+`ev.record.object.contains("locked")`.
+
+### Let callers claim, join, hand over or reopen a record
+
+| To let a caller | Use |
+| --- | --- |
+| claim a record whose `owner` is `""` | the claim rule below |
+| claim a record whose `owner` was never set, or is an unset relation | a custom route: null matches no comparison in a rule |
+| add themselves to a record they cannot edit yet | a custom route that writes that one field: a rule that lets them in lets them change the other fields too |
+| hand their record to somebody else | a custom route: a rule would have to accept the caller on the updated record as well |
+| send their record back to an earlier state | a rule that names every state they may leave and enter: `@request.auth.id = owner && status in ("draft", "review")`; for one direction only, a custom route |
+
+The claim rule, for a text field `owner` that is created as `""`:
+
+```jsonc
+"updateRule": "@request.auth.id = owner || (owner = \"\" && @request.auth.id != \"\")"
+```
+
+Until a record is claimed, anyone signed in may also change its other fields. The route
+has neither limit:
+
+```zig
+const ClaimNote = struct { id: []const u8, user_id: []const u8 };
+
+fn claimNoteTxn(t: *zigbase.Tx, p: *const ClaimNote) anyerror!std.json.Value {
+    const note = (try t.records().get("notes", p.id, .{})) orelse return error.NoteNotFound;
+    const owner = note.object.get("owner") orelse .null;
+    if (owner == .string and owner.string.len > 0) return error.NoteNotFound; // taken
+
+    var patch: std.json.ObjectMap = .empty;
+    try patch.put(t.arena(), "owner", .{ .string = p.user_id });
+    return (try t.records().update("notes", p.id, .{ .object = patch })) orelse error.NoteNotFound;
+}
+
+fn claimNote(ctx: *zigbase.Ctx) anyerror!zigbase.http.Response {
+    const user = ctx.user() orelse return ctx.notFound();
+    const id = ctx.request.?.param("id") orelse return ctx.notFound();
+    const params = ClaimNote{ .id = id, .user_id = user.id };
+    const note = ctx.txWith(std.json.Value, &params, claimNoteTxn) catch |err| switch (err) {
+        error.NoteNotFound => return ctx.notFound(),
+        else => return err,
+    };
+    return ctx.json(200, note);
+}
+```
+
+```zig
+.routes = .{
+    .{ .method = .POST, .path = "/api/notes/:id/claim", .handler = claimNote, .auth = .{ .authed = "users" } },
+},
+```
+
+The other routes have the same shape: check the stored record (for a hand-over or a
+reopen, that `owner` is the caller), then write only the field in question.
+[The route recipe below](#recipe-a-custom-business-route-with-a-path-param--db-write)
+explains the parts, and what PostgreSQL replicas need in addition.
+
 ### Public read OR owner read
 
 Anyone may read published rows; the owner may additionally read their own
@@ -366,8 +443,9 @@ Here `listing.simulator.owner` traverses `bookings.listing` →
 
 ### How does the `owner` field get set on create?
 
-A rule like `updateRule: "@request.auth.id = owner"` only protects *existing* rows.
-You still must ensure the `owner` field is correctly populated **at create time**.
+A rule like `updateRule: "@request.auth.id = owner"` only protects rows that *exist*:
+nobody else can change them or their `owner`. You still must ensure the `owner` field is
+correctly populated **at create time**.
 Two patterns:
 
 1. **Server sets it (recommended).** A `beforeCreate` hook overwrites `owner` from
