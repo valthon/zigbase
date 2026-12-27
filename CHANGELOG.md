@@ -4,6 +4,38 @@ All notable changes to ZigBase are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.15.0] - 2026-12-27
+
+### Breaking
+
+- **An update must now satisfy the update rule and the ability on the record as it is stored, not only on the record as the update leaves it.** Before, a request could meet them with the values it sent (see Security). Superuser requests, `@public` rules without an ability, and rules over `@request.data.*` alone behave as before. Look at every other update rule and at every update ability; [docs/recipes.md](docs/recipes.md#let-callers-claim-join-hand-over-or-reopen-a-record) shows what to write where the old behavior was wanted:
+  - A rule on the record's state must hold before and after the update. Under `status = "draft"` a published record can no longer be sent back to draft, nor an archived one restored. Name every state a caller may leave and enter (`status in ("draft", "review")`), or use a custom route.
+  - Claiming a record needs a rule that says so: `@request.auth.id = owner || (owner = "" && @request.auth.id != "")`. `owner = ""` matches a stored empty string; a field that was never set, or an unset relation, needs a custom route.
+  - Adding oneself to a record that one may not update needs a custom route.
+  - Moving a record to another account needs the ability in both accounts.
+- **`PATCH` of a record answers some refused requests with another status**, so that a refusal no longer shows that the record exists. A caller who may not update the record now gets the `404` of an unknown id also where an error about the fields or files in the body used to give `400`. Without a file in the request, invalid JSON (`400`) and, in a collection with a `tenant_field`, a caller without an active account (`403`) are refused before the record is looked up, so they get that status for an unknown id too, not `404`. Only a locked rule still answers `403` for a record that exists. Adjust clients that tell these statuses apart.
+
+### Fixes
+
+- On PostgreSQL, deleting a record now checks the delete rule and the ability under a row lock held until the delete, and `beforeDelete` hooks see the record that was checked. Before, the check ran before the transaction: if another connection changed the record at that moment, for example to give it to another owner, the former owner's `DELETE` still removed it.
+- Large HTTP request bodies no longer leave temporary files behind in `/tmp` (#535).
+
+### Changed
+
+- The official Docker image now builds on `gcr.io/distroless/static-debian13:nonroot` (was `static-debian12`), picking up Debian 13's refreshed CA bundle. The image still ships only the static binary, CA certificates and the numeric `nonroot` user.
+
+### Security
+
+- `PATCH` of a record checked the update rule and the ability only on the updated record. A caller who knew a record's id could meet them with values from the request, and so change, take over and read a record they had no access to. **Every release up to and including 0.14.0 is affected; upgrade to 0.15.0.** The apps at risk are those in which an update rule or an ability reads a field that a request can write: an owner (`@request.auth.id = owner`), a relation (`note.owner`), an account (`.via = "account"`), but also a state (`status = "draft"`), where anonymous callers too could rewrite a record if the rule does not ask who is calling. In collections with a `tenant_field`, members of the same account were not protected from each other. A `beforeUpdate` hook that writes the caller into the owner field handed the record to any signed-in caller. JSON bodies and multipart forms without a file were affected in every release, multipart forms with a file up to 0.13.0; requests with an `Idempotency-Key` were not. The stored record is now checked before `beforeUpdate` hooks run and, on PostgreSQL, under a row lock held until the write, for keyed requests too. After upgrading, look for records with an unexpected owner, account or state. The details are under F20 in [docs/security-audit.md](docs/security-audit.md).
+
+### Internal
+
+- Agent instructions for this repository now live in `AGENTS.md`, which `CLAUDE.md` includes, so Codex and Claude Code read the same rules. The architecture notes moved to `CONTRIBUTING.md`.
+- Bumped GitHub Actions to their latest majors (`actions/cache` v6, `actions/setup-node` v7, `jdx/mise-action` v5, and the Docker login/metadata/buildx/qemu/build-push actions to their node24 releases).
+- TypeScript client dev tooling: TypeScript 6.0, tsup 9, Vitest 5 and `@types/node` 26; the examples' Vitest and `@types/node` move to their latest patch releases.
+- Pinned ruff moves to 0.17.8; a root `ruff.toml` keeps the repo-level lint on the pre-0.16 default rule set. psycopg 3.3.10 for the Rails Postgres exporter tests.
+- Dart client dev dependencies (`lints` 6, `test` 1.34) and Kotlin client catalog (Kotlin 2.5.0, kotlinx-serialization 1.13.0, Ktor 3.6.3, Spotless 8.12.0, JUnit 6.1.3).
+
 ## [0.14.0] - 2026-11-19
 
 ### Breaking
