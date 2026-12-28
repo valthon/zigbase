@@ -1,6 +1,6 @@
 services:
   zigbase:
-    image: ghcr.io/valthon/zigbase:0.13.0
+    image: ghcr.io/valthon/zigbase:0.15.0
     volumes:
       - data:/data
     environment:
