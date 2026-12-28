@@ -40,7 +40,7 @@ section() {
     }'
 }
 
-has() { printf '%s\n' "$2" | grep -Fxq -- "$1"; }
+has() { grep -Fxq -- "$1" <<< "$2"; }
 
 # The pure core: given the ledger's OLD and NEW contents, report every append-only
 # violation. No git, no filesystem — so `--self-test` below can exercise it directly.
