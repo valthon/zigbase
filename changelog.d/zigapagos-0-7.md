@@ -1,0 +1,2 @@
+### Changed
+- The Zigapagos pairing guide, the full-stack Agent Skills, the example frontends and the public site use Zigapagos 0.7.0, whose bundled `@zigbase/server` is 0.15.0. Zigapagos 0.5.0 bundles ZigBase 0.13.0, which has the update-check defect fixed in 0.15.0. From Zigapagos 0.6.0 on, islands that import `@zigbase/client` need it listed in `frontend/z-runtime.config.json`; the guide shows how.

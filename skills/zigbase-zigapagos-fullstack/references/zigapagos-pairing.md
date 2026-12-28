@@ -46,6 +46,7 @@ app/
 ├── security/public-rules.json
 ├── frontend/
 │   ├── zigapagos.ziggy
+│   ├── z-runtime.config.json # packages that islands may import
 │   ├── content/
 │   ├── layouts/
 │   ├── assets/
@@ -61,7 +62,7 @@ cd app
 zig fetch --save git+https://github.com/valthon/zigbase
 mkdir frontend
 cd frontend
-npx --yes --package zigapagos@0.5.0 -- zigapagos init
+npx --yes --package zigapagos@0.7.0 -- zigapagos init
 ```
 
 Pin Zigapagos in the repository's launcher or package scripts. Pin ZigBase through
@@ -73,7 +74,7 @@ Build the frontend release into `frontend/dist`, then build the application bina
 
 ```sh
 cd frontend
-npx --yes --package zigapagos@0.5.0 -- zigapagos release --output=dist --force
+npx --yes --package zigapagos@0.7.0 -- zigapagos release --output=dist --force
 cd ..
 mise exec zig@0.17.1 -- zig build
 ```
@@ -104,7 +105,7 @@ Zigapagos can run the built consumer binary rather than its stock backend:
 mise exec zig@0.17.1 -- zig build
 cd frontend
 ZIGAPAGOS_DEV_BACKGROUND=0 ZIGBASE_SERVE_BACKGROUND=0 \
-  npx --yes --package zigapagos@0.5.0 -- zigapagos dev \
+  npx --yes --package zigapagos@0.7.0 -- zigapagos dev \
   --site=dist --data-dir=../zb_data --zigbase=../zig-out/bin/app \
   --watch-dir=content --watch-dir=layouts --watch-dir=assets
 ```
@@ -129,6 +130,14 @@ retain the default `-Ddev-tools=true` build setting:
   --title "App API" --server https://app.example.com
 ```
 
+Zigapagos 0.6.0 and later refuse a package import in an island unless the site allows it. If an
+island imports `@zigbase/client`, directly or through the generated client, put this in
+`frontend/z-runtime.config.json`:
+
+```json
+{ "islandImports": { "firstParty": ["@zigbase/client"] } }
+```
+
 Do not generate from an empty or stale data directory. Framework collections are provisioned on
 server boot; OpenAPI/type generation inspects the live logical collection model and does not boot
 or provision the application for you.
@@ -147,9 +156,9 @@ mise exec zig@0.17.1 -- zig build test --summary all
 
 # Frontend static analysis and release integrity
 cd frontend
-npx --yes --package zigapagos@0.5.0 -- zigapagos validate --format=json
-npx --yes --package zigapagos@0.5.0 -- zigapagos release --output=dist --force
-npx --yes --package zigapagos@0.5.0 -- zigapagos doctor dist --format=json
+npx --yes --package zigapagos@0.7.0 -- zigapagos validate --format=json
+npx --yes --package zigapagos@0.7.0 -- zigapagos release --output=dist --force
+npx --yes --package zigapagos@0.7.0 -- zigapagos doctor dist --format=json
 cd ..
 
 # SDK type safety and real HTTP transport
@@ -170,7 +179,7 @@ For a generic command runner, Zigapagos can own the temporary server lifecycle:
 ```sh
 cd frontend
 ZIGBASE_SERVE_BACKGROUND=0 \
-  npx --yes --package zigapagos@0.5.0 -- zigapagos e2e \
+  npx --yes --package zigapagos@0.7.0 -- zigapagos e2e \
   --site=dist --zigbase=../zig-out/bin/app -- node ../test/smoke.mjs
 ```
 
