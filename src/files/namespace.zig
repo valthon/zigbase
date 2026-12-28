@@ -74,7 +74,7 @@ test "namespace is engine-owned and tombstones prevent prefix reuse" {
     const json = try schema.collectionToJson(a, updated);
     defer a.free(json);
     try std.testing.expect(std.mem.indexOf(u8, json, "storage_namespace") == null);
-    const input = try schema.parseCollectionInput(a, "{\"name\":\"fresh\",\"fields\":[],\"options\":{},\"storage_namespace\":\"photos\"}");
+    const input = try schema.parseCollectionInput(a, "{\"name\":\"fresh\",\"fields\":[],\"options\":{},\"storage_namespace\":\"photos\"}", null);
     defer input.deinit(a);
     try std.testing.expectEqualStrings("", input.storage_namespace);
     const imported = try collections.create(a, std.testing.io, &w, input);

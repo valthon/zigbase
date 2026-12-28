@@ -397,6 +397,13 @@ fn updateImpl(alloc: std.mem.Allocator, io: std.Io, w: *db.Db, id_or_name: []con
     // definition even when another writer restores the expected one (ABA).
     const old = (try get(sa, w, id_or_name)) orelse return error.NotFound;
     try validateStoredName(alloc, old.name);
+    // The type decides which columns and constraints the engine owns, and `updateRow` never
+    // writes it: a definition of another type would rebuild the table for a collection that
+    // does not exist (dropping an auth collection's credentials, for one).
+    if (newc.type != old.type) {
+        last_errors = try alloc.dupe(schema.ValidationError, &.{schema.type_change});
+        return error.Validation;
+    }
     newc.id = try sa.dupe(u8, old.id);
     newc.name = try sa.dupe(u8, old.name);
     // Only desired identities will trust these names. Removed identities instead

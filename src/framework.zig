@@ -3669,7 +3669,7 @@ fn schemaCheckRulesImpl(allocator: std.mem.Allocator, io: std.Io, environ: *cons
                 std.log.err("schema check-rules: cannot read '{s}': {s}", .{ file, @errorName(e) });
                 return e;
             };
-            const doc = schema_doc.parse(arena, bytes) catch |e| {
+            const doc = schema_doc.parse(arena, bytes, &.{}) catch |e| {
                 std.log.err("schema check-rules: '{s}' is not a valid schema document: {s}", .{ file, @errorName(e) });
                 return e;
             };
@@ -3756,7 +3756,28 @@ fn schemaApplyImpl(
         std.log.err("schema apply: cannot read '{s}': {s}", .{ file, @errorName(e) });
         return e;
     };
-    const doc = schema_doc.parse(a, bytes) catch |e| {
+
+    const w = holder.pool.acquireWriter();
+    defer holder.pool.releaseWriter();
+
+    // Keep the document's collection types, the prospective-schema check and DDL on one
+    // serialized metadata snapshot.
+    // Collection writes join this transaction via SAVEPOINT, making every create,
+    // rebuild, prune and generation bump all-or-nothing. SQLite ignores foreign_keys
+    // inside BEGIN, so disable it first for rebuilds and restore it on both return
+    // paths, after rollback/commit. Dry runs briefly take this writer/schema lock too;
+    // destructive dry-run exit(2) relies on process teardown to release the connection.
+    const outer_sqlite = db.dbDialect(w).kind == .sqlite;
+    if (outer_sqlite) try w.exec("PRAGMA foreign_keys=OFF;");
+    defer if (outer_sqlite) w.exec("PRAGMA foreign_keys=ON;") catch {};
+    try w.beginImmediate();
+    defer if (w.inTransaction()) w.rollback() catch {};
+    try @import("schema_gen.zig").lock(w);
+    const all_live = try collections_mod.list(a, w);
+    var live: std.ArrayList(schema.Collection) = .empty;
+    for (all_live) |c| if (!c.system) try live.append(a, c);
+
+    const doc = schema_doc.parse(a, bytes, all_live) catch |e| {
         std.log.err("schema apply: '{s}' is not a valid schema document: {s}", .{ file, @errorName(e) });
         return e;
     };
@@ -3768,7 +3789,7 @@ fn schemaApplyImpl(
     // unparseable rule is refused WHOLE: nothing is written, not even the collections whose
     // rules are fine.
     //
-    // This first gate needs no database. Reference validation follows below, using the
+    // This first gate reads the document alone. Reference validation follows below, using the
     // complete proposed schema rather than the not-yet-updated live tables. Invalid rules
     // exit 1; public-rule warnings remain the explicit lint command's job, and exit 2
     // remains reserved for destructive dry-run plans.
@@ -3816,9 +3837,8 @@ fn schemaApplyImpl(
     // two agree BY CONSTRUCTION rather than by maintenance.
     //
     // Whole-document, like the rule gate above: a document with one bad field is refused
-    // entire, and stderr names every problem at once so fixing it takes one pass. Validation
-    // is a property of the document alone, so nothing here needs the live schema — the
-    // failures that DO need it (a relation whose target exists nowhere, a name already
+    // entire, and stderr names every problem at once so fixing it takes one pass. The failures
+    // that need the live schema (a relation whose target exists nowhere, a name already
     // taken) still surface from the write, which is now rolled back whole.
     {
         var verrs: std.ArrayList(schema.ValidationError) = .empty;
@@ -3847,25 +3867,6 @@ fn schemaApplyImpl(
             return error.Validation;
         }
     }
-
-    const w = holder.pool.acquireWriter();
-    defer holder.pool.releaseWriter();
-
-    // Keep the prospective-schema check and DDL on one serialized metadata snapshot.
-    // Collection writes join this transaction via SAVEPOINT, making every create,
-    // rebuild, prune and generation bump all-or-nothing. SQLite ignores foreign_keys
-    // inside BEGIN, so disable it first for rebuilds and restore it on both return
-    // paths, after rollback/commit. Dry runs briefly take this writer/schema lock too;
-    // destructive dry-run exit(2) relies on process teardown to release the connection.
-    const outer_sqlite = db.dbDialect(w).kind == .sqlite;
-    if (outer_sqlite) try w.exec("PRAGMA foreign_keys=OFF;");
-    defer if (outer_sqlite) w.exec("PRAGMA foreign_keys=ON;") catch {};
-    try w.beginImmediate();
-    defer if (w.inTransaction()) w.rollback() catch {};
-    try @import("schema_gen.zig").lock(w);
-    const all_live = try collections_mod.list(a, w);
-    var live: std.ArrayList(schema.Collection) = .empty;
-    for (all_live) |c| if (!c.system) try live.append(a, c);
 
     // Resolve against the complete proposed graph, not today's tables. This also runs for
     // --dry-run: newly added fields and forward/cyclic relations exist in this metadata

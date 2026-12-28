@@ -129,6 +129,9 @@ Collection management endpoints are **superuser-only**.
 
 ### Input vs. output shape
 
+`type` is `base` (the default) or `auth`, and is set when the collection is created. A
+PATCH may omit it; one that names another type is refused with `400` and changes nothing.
+
 On **input** (POST/PATCH), the field list is supplied under the key `fields`.
 On **output**, the serialized collection exposes the field list under the key
 `schema`:

@@ -1625,3 +1625,48 @@ test "PostgreSQL identity uniqueness follows column collation including nondeter
     try std.testing.expectEqual(@as(i64, 2), try count(w, "SELECT count(*) FROM members WHERE email='Alice@example.com' AND email!='';"));
     try std.testing.expectError(error.AuthIdentityIndexConflict, identity.verify(a, w, "members", "email"));
 }
+
+/// The type is part of what an update may not change: a definition of another type names other
+/// engine-owned columns and constraints than the table has.
+fn updateRefusesAnotherType(comptime backend: Backend) !void {
+    const a = std.testing.allocator;
+    var c = try Conn.open(backend, "type");
+    defer c.deinit();
+    const w = &c.db;
+    const owned = try collections.create(a, std.testing.io, w, slugs("account", &.{}));
+    defer owned.deinit(a);
+    const fields = [_]schema.Field{.{ .id = "bio_fid", .name = "bio", .options = .{ .text = .{} } }};
+    const people = try collections.create(a, std.testing.io, w, .{ .id = "", .name = "people", .type = .auth, .fields = &fields });
+    defer people.deinit(a);
+    try w.exec("INSERT INTO people (id,created,updated,email,username,\"passwordHash\",\"tokenKey\") VALUES ('p1','','','p@x.io','','hash','key');");
+    const generation = try schema_gen.read(w);
+
+    var as_auth = slugs("account", &.{});
+    as_auth.type = .auth;
+    const as_base = schema.Collection{ .id = "", .name = "people", .fields = &fields };
+    for ([_]schema.Collection{ as_auth, as_base }) |def| {
+        try std.testing.expectError(error.Validation, collections.update(a, std.testing.io, w, def.name, def));
+        const errs = collections.last_errors.?;
+        defer a.free(errs);
+        collections.last_errors = null;
+        try std.testing.expectEqual(@as(usize, 1), errs.len);
+        try std.testing.expectEqualStrings("type", errs[0].field);
+    }
+    try std.testing.expectEqual(generation, try schema_gen.read(w));
+    try expectTenantScoped(w, "kept");
+    try std.testing.expectEqual(@as(i64, 1), try count(w, "SELECT count(*) FROM people WHERE email='p@x.io' AND \"passwordHash\"='hash' AND \"tokenKey\"='key';"));
+
+    // Startup provisioning keeps the stored type as well.
+    try provision.applySpecs(a, std.testing.io, w, &.{as_base});
+    const live = (try collections.get(a, w, "people")).?;
+    defer live.deinit(a);
+    try std.testing.expectEqual(schema.CollectionType.auth, live.type);
+    try std.testing.expectEqual(@as(i64, 1), try count(w, "SELECT count(*) FROM people WHERE \"passwordHash\"='hash';"));
+}
+
+test "an update naming another collection type is refused and changes nothing (sqlite)" {
+    try updateRefusesAnotherType(.sqlite);
+}
+test "an update naming another collection type is refused and changes nothing (postgres)" {
+    try updateRefusesAnotherType(.postgres);
+}

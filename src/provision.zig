@@ -1014,6 +1014,10 @@ pub fn ensureCollection(
         return;
     }
     const live = existing.?;
+    if (spec.type != live.type) std.log.warn(
+        "provision: collection '{s}' type changed ({s} -> {s}); SKIPPED — a collection keeps the type it was created with",
+        .{ spec.name, @tagName(live.type), @tagName(spec.type) },
+    );
     // Diff user fields. `live.fields` from get() includes injected auth system
     // fields for auth collections; compare only against non-system field names.
     // (additions/merged below skip .deinit(): this fn runs under applySpecs'

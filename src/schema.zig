@@ -1518,8 +1518,20 @@ fn dupOptStr(alloc: std.mem.Allocator, v: ?[]const u8) !?[]const u8 {
     return if (v) |s| try alloc.dupe(u8, s) else null;
 }
 
+/// What a caller is told when a definition names another type than the stored collection's.
+pub const type_change = ValidationError{
+    .field = "type",
+    .code = codes.s(.validation_value),
+    .message = "A collection's type cannot be changed; omit it or send the current type.",
+};
+
 /// Parse a request body into a Collection (id left empty; create/update assign it).
-pub fn parseCollectionInput(alloc: std.mem.Allocator, s: []const u8) !Collection {
+///
+/// `stored` is the type of the collection this definition updates, or null when it creates one.
+/// The type decides which fields the engine owns, so an update takes it from the stored
+/// collection: the body may omit it, and anything but the stored type is
+/// `error.CollectionTypeChange`. A new collection defaults to `base`.
+pub fn parseCollectionInput(alloc: std.mem.Allocator, s: []const u8, stored: ?CollectionType) !Collection {
     const parsed = try std.json.parseFromSlice(Value, alloc, s, .{});
     defer parsed.deinit(); // everything retained is duped into `alloc` before return
     const obj = parsed.value;
@@ -1544,7 +1556,11 @@ pub fn parseCollectionInput(alloc: std.mem.Allocator, s: []const u8) !Collection
     // `name` escapes into the returned Collection; any later fallible step in this function
     // (fieldsFromJson/indexesFromJson/the rule dupes/optionsFromJson) must not leak it on error.
     errdefer alloc.free(name);
-    const ctype = std.meta.stringToEnum(CollectionType, objGetStr(obj, "type") orelse "base") orelse .base;
+    const requested = std.meta.stringToEnum(CollectionType, objGetStr(obj, "type") orelse "");
+    if (stored != null and requested != stored) {
+        if (objGet(obj, "type")) |t| if (t != .null) return error.CollectionTypeChange;
+    }
+    const ctype = stored orelse requested orelse .base;
 
     const raw_fields = if (obj.object.get("fields")) |fv| blk: {
         const fs = try std.json.Stringify.valueAlloc(sa, fv, .{});
@@ -1674,7 +1690,7 @@ test "parseCollectionInput then collectionToJson round-trips the essentials" {
         \\  {"id":"f2","name":"price","type":"number","options":{"mode":"fixed","scale":2}}
         \\]}
     ;
-    var col = try parseCollectionInput(a, input);
+    var col = try parseCollectionInput(a, input, null);
     try std.testing.expectEqualStrings("posts", col.name);
     try std.testing.expectEqual(CollectionType.base, col.type);
     try std.testing.expectEqual(@as(usize, 2), col.fields.len);
@@ -2326,7 +2342,7 @@ test "parseCollectionInput keeps a reserved-named field on a BASE collection so 
         \\  {"id":"","name":"email","type":"text"},
         \\  {"id":"","name":"created","type":"text"},
         \\  {"id":"","name":"nickname","type":"text"}],"options":{}}
-    );
+    , null);
     defer col.deinit(a);
     try std.testing.expectEqual(@as(usize, 3), col.fields.len);
 
@@ -2357,7 +2373,7 @@ test "parseCollectionInput still drops an AUTH collection's own system fields" {
         \\  {"id":"","name":"created","type":"text"},
         \\  {"id":"","name":"updated","type":"text"},
         \\  {"id":"","name":"bio","type":"text"}],"options":{}}
-    );
+    , null);
     defer col.deinit(a);
     try std.testing.expectEqual(@as(usize, 1), col.fields.len);
     try std.testing.expectEqualStrings("bio", col.fields[0].name);
@@ -2366,6 +2382,26 @@ test "parseCollectionInput still drops an AUTH collection's own system fields" {
     defer errs.deinit(a);
     try validate(a, col, &errs);
     try std.testing.expectEqual(@as(usize, 0), errs.items.len);
+}
+
+test "parseCollectionInput takes an update's type from the stored collection" {
+    const a = std.testing.allocator;
+    // Without a type, an update of an auth collection is an auth definition: the echoed system
+    // fields are dropped, not kept as fields of a base collection.
+    for ([_][]const u8{ "", "\"type\":null,", "\"type\":\"auth\"," }) |t| {
+        const body = try a.print("{{\"name\":\"users\",{s}\"fields\":[{{\"id\":\"_email\",\"name\":\"email\",\"type\":\"email\"}},{{\"id\":\"b\",\"name\":\"bio\",\"type\":\"text\"}}],\"options\":{{}}}}", .{t});
+        defer a.free(body);
+        const col = try parseCollectionInput(a, body, .auth);
+        defer col.deinit(a);
+        try std.testing.expectEqual(CollectionType.auth, col.type);
+        try std.testing.expectEqual(@as(usize, 1), col.fields.len);
+    }
+    for ([_][]const u8{ "\"base\"", "\"view\"", "\"nonsense\"", "7" }) |t| {
+        const body = try a.print("{{\"name\":\"users\",\"type\":{s},\"fields\":[]}}", .{t});
+        defer a.free(body);
+        try std.testing.expectError(error.CollectionTypeChange, parseCollectionInput(a, body, .auth));
+    }
+    try std.testing.expectError(error.CollectionTypeChange, parseCollectionInput(a, "{\"name\":\"posts\",\"type\":\"auth\"}", .base));
 }
 
 test "Collection.deinit frees an auth collection that was never auth-injected" {
@@ -2377,7 +2413,7 @@ test "Collection.deinit frees an auth collection that was never auth-injected" {
     // the auth collections it already parsed when a later collection in the document is
     // malformed. Discriminate on the actual injection, not on the type tag.
     const a = std.testing.allocator;
-    const col = try parseCollectionInput(a, "{\"name\":\"users\",\"type\":\"auth\",\"fields\":[{\"id\":\"\",\"name\":\"bio\",\"type\":\"text\"}],\"options\":{}}");
+    const col = try parseCollectionInput(a, "{\"name\":\"users\",\"type\":\"auth\",\"fields\":[{\"id\":\"\",\"name\":\"bio\",\"type\":\"text\"}],\"options\":{}}", null);
     col.deinit(a); // must not panic, and must free `bio`
 }
 
@@ -2428,12 +2464,12 @@ test "collection input rejects invalid password minima and preserves boundaries"
     for ([_][]const u8{ "-1", "256", "9.5", "null", "\"8\"" }) |value| {
         const input = try a.print("{{\"name\":\"members\",\"type\":\"auth\",\"fields\":[],\"options\":{{\"auth\":{{\"minPasswordLength\":{s}}}}}}}", .{value});
         defer a.free(input);
-        try std.testing.expectError(error.InvalidMinPasswordLength, parseCollectionInput(a, input));
+        try std.testing.expectError(error.InvalidMinPasswordLength, parseCollectionInput(a, input, null));
     }
     for ([_]u8{ 0, 255 }) |minimum| {
         const input = try a.print("{{\"name\":\"members\",\"type\":\"auth\",\"fields\":[],\"options\":{{\"auth\":{{\"minPasswordLength\":{d}}}}}}}", .{minimum});
         defer a.free(input);
-        const col = try parseCollectionInput(a, input);
+        const col = try parseCollectionInput(a, input, null);
         defer col.deinit(a);
         try std.testing.expectEqual(minimum, col.options.auth.minPasswordLength);
     }

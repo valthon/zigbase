@@ -4293,8 +4293,8 @@ and applies the **minimal safe change set** (running it twice is a clean no-op):
   (`null`) in the literal means "unspecified: leave whatever is live alone"; to lock a
   rule explicitly, spell it `""` (blank and unset are the same rule at evaluation time
   — superusers only — so switching between them is not treated as a change).
-- A **non-additive** change — a field rename, drop, type/storage-class change,
-  select narrowing, or any other existing field option or flag change —
+- A **non-additive** change — another collection `.type`, a field rename, drop,
+  type/storage-class change, select narrowing, or any other existing field option or flag change —
   is **detected, logged, and SKIPPED** (never applied, so no data loss). Relation
   targets must reference a known collection (a comptime collection or a pre-existing
   live one such as `_superusers`); an unknown target is a startup error.

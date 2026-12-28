@@ -145,6 +145,9 @@ there is no separate migration-only code path that could disagree with what `POS
   their **stable id** (falling back to name for a field with no id in the document, e.g.
   hand-written). This is what lets a rename-by-id survive a table rebuild without losing
   data — see `schema.zig`'s stable-field-id mechanism in the main architecture docs.
+- A collection **keeps its type.** A document may omit `type` for a collection that already
+  exists; one that names another type is refused whole, in `--dry-run` too. A new collection
+  without a `type` is a `base` collection.
 - Apply is **scoped to the collections named in the document.** A live collection not
   mentioned in the document is reported as **`untracked`** and left alone; pass `--prune`
   to delete it instead (requires `--allow-destructive`).

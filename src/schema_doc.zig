@@ -8,7 +8,7 @@ const migrations = @import("migrations.zig");
 /// and teach `parse` to accept both.
 pub const doc_version: u32 = 1;
 
-pub const DocError = error{ UnsupportedVersion, InvalidDocument } ||
+pub const DocError = error{ UnsupportedVersion, InvalidDocument, CollectionTypeChange } ||
     collections.EngineError || std.mem.Allocator.Error;
 
 /// Free a slice returned by `parse` (or by `collections.list`): every element owns its
@@ -112,7 +112,10 @@ pub fn dump(alloc: std.mem.Allocator, w: *db.Db) DocError![]u8 {
 /// Parse a document into collections, in document order. Each element is parsed by
 /// `schema.parseCollectionInput` — the SAME parse the REST `POST /api/collections` handler
 /// uses, so a document can never mean something the API would not.
-pub fn parse(alloc: std.mem.Allocator, bytes: []const u8) DocError![]schema.Collection {
+///
+/// `live` holds the collections the document will update: an element that names one takes its
+/// type from there, as a REST update does. Pass none when there is no database.
+pub fn parse(alloc: std.mem.Allocator, bytes: []const u8, live: []const schema.Collection) DocError![]schema.Collection {
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
     const sa = scratch.allocator();
@@ -138,7 +141,14 @@ pub fn parse(alloc: std.mem.Allocator, bytes: []const u8) DocError![]schema.Coll
     for (list.array.items) |el| {
         if (el != .object) return DocError.InvalidDocument;
         const one = try std.json.Stringify.valueAlloc(sa, el, .{});
-        const col = schema.parseCollectionInput(alloc, one) catch |e| return switch (e) {
+        const stored: ?schema.Collection = if (el.object.get("name")) |name| for (live) |c| {
+            if (name == .string and std.mem.eql(u8, name.string, c.name)) break c;
+        } else null else null;
+        const col = schema.parseCollectionInput(alloc, one, if (stored) |c| c.type else null) catch |e| return switch (e) {
+            error.CollectionTypeChange => {
+                std.log.err("collection '{s}' field 'type': {s} The current type is '{s}'.", .{ stored.?.name, schema.type_change.message, @tagName(stored.?.type) });
+                return DocError.CollectionTypeChange;
+            },
             // OOM is not a malformed document; report it as what it is instead of masking an
             // allocation failure as `InvalidDocument` (which a caller could plausibly treat as
             // "fix your input and retry" rather than "the process is out of memory").
@@ -257,7 +267,7 @@ test "parse round-trips a dumped document" {
     const doc = try dump(a, &conn);
     defer a.free(doc);
 
-    const cols = try parse(a, doc);
+    const cols = try parse(a, doc, &.{});
     defer freeCollections(a, cols);
 
     try std.testing.expectEqual(@as(usize, 1), cols.len);
@@ -273,10 +283,19 @@ test "parse round-trips a dumped document" {
     try std.testing.expectEqualStrings("idx_posts_title", cols[0].indexes[0].name);
 }
 
+test "parse takes a live collection's type when omitted" {
+    const a = std.testing.allocator;
+    const live = [_]schema.Collection{.{ .id = "c", .name = "users", .type = .auth, .fields = &.{} }};
+    const cols = try parse(a, "{\"zigbaseSchema\":1,\"collections\":[{\"name\":\"users\",\"fields\":[],\"options\":{}},{\"name\":\"fresh\",\"fields\":[],\"options\":{}}]}", &live);
+    defer freeCollections(a, cols);
+    try std.testing.expectEqual(schema.CollectionType.auth, cols[0].type);
+    try std.testing.expectEqual(schema.CollectionType.base, cols[1].type);
+}
+
 test "parse rejects a missing or future version and a non-object root" {
     const a = std.testing.allocator;
-    try std.testing.expectError(DocError.InvalidDocument, parse(a, "[]"));
-    try std.testing.expectError(DocError.InvalidDocument, parse(a, "{\"collections\":[]}"));
-    try std.testing.expectError(DocError.UnsupportedVersion, parse(a, "{\"zigbaseSchema\":99,\"collections\":[]}"));
-    try std.testing.expectError(DocError.InvalidDocument, parse(a, "{\"zigbaseSchema\":1}"));
+    try std.testing.expectError(DocError.InvalidDocument, parse(a, "[]", &.{}));
+    try std.testing.expectError(DocError.InvalidDocument, parse(a, "{\"collections\":[]}", &.{}));
+    try std.testing.expectError(DocError.UnsupportedVersion, parse(a, "{\"zigbaseSchema\":99,\"collections\":[]}", &.{}));
+    try std.testing.expectError(DocError.InvalidDocument, parse(a, "{\"zigbaseSchema\":1}", &.{}));
 }
