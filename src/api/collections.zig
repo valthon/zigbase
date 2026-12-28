@@ -234,7 +234,7 @@ pub fn update(ctx: *http.RequestCtx) anyerror!http.Response {
         error.NotFound => return ApiError.notFound().toResponse(ctx.allocator.a),
         error.MigrationObjectConflict, error.UnsafeSqliteRebuild => return ApiError.badRequest(collections.last_rebuild_error).toResponse(ctx.allocator.a),
         error.Validation => return validationResponse(ctx),
-        error.Conflict, error.Constraint => return ApiError.conflict("Conflict.").toResponse(ctx.allocator.a),
+        error.Conflict, error.Constraint => return ApiError.conflict(if (collections.last_rebuild_error.len > 0) collections.last_rebuild_error else "Conflict.").toResponse(ctx.allocator.a),
         error.SearchDisabled => return ApiError.badRequest("Full-text search is not enabled in this build; remove `searchable` from the fields.").toResponse(ctx.allocator.a),
         else => return e,
     };

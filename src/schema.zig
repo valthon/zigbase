@@ -1011,6 +1011,64 @@ pub const Index = struct {
 
 pub const ValidationError = struct { field: []const u8, code: []const u8, message: []const u8 };
 
+pub fn fieldIndexById(fields: []const Field, id: []const u8) ?usize {
+    if (id.len == 0) return null;
+    for (fields, 0..) |field, i| {
+        if (std.mem.eql(u8, field.id, id)) return i;
+    }
+    return null;
+}
+
+fn fieldIndexByName(fields: []const Field, name: []const u8) ?usize {
+    for (fields, 0..) |field, i| {
+        if (std.ascii.eqlIgnoreCase(field.name, name)) return i;
+    }
+    return null;
+}
+
+fn fieldIdentityError(name: []const u8, message: []const u8) ValidationError {
+    return .{ .field = name, .code = codes.s(.validation_value), .message = message };
+}
+
+fn isAuthFieldId(collection_type: CollectionType, id: []const u8) bool {
+    return collection_type == .auth and fieldIndexById(authSystemFields(), id) != null;
+}
+
+/// Legacy user fields with these ids can only be identified by name.
+pub fn storedFieldNeedsId(stored: Collection, index: usize) bool {
+    const field = stored.fields[index];
+    if (isInjectedField(stored.type, field.name)) return false;
+    return field.id.len == 0 or isAuthFieldId(stored.type, field.id) or
+        fieldIndexById(stored.fields[0..index], field.id) != null or
+        fieldIndexById(stored.fields[index + 1 ..], field.id) != null;
+}
+
+/// Pair validated update fields with stored fields. Each result is a stored index
+/// or null for a new column. The diff and the DDL write use this same mapping.
+pub fn matchUpdateFields(stored: Collection, incoming: []const Field, matches: []?usize) ?ValidationError {
+    for (incoming, 0..) |field, i| {
+        const by_name = fieldIndexByName(stored.fields, field.name);
+        const by_id = blk: {
+            // Auth ids may be echoed by a legacy client updating an existing user
+            // field. They never point to a user column or name a new field.
+            if (isAuthFieldId(stored.type, field.id)) {
+                if (by_name == null) return fieldIdentityError(field.name, "Field id is reserved for an auth system field.");
+                break :blk null;
+            }
+            const index = fieldIndexById(stored.fields, field.id) orelse break :blk null;
+            break :blk if (storedFieldNeedsId(stored, index)) null else index;
+        };
+        if (by_id != null and by_name != null and by_id != by_name)
+            return fieldIdentityError(field.name, "The name and id match different stored fields. Free the name in a separate update.");
+        matches[i] = by_id orelse by_name;
+        if (matches[i]) |index| {
+            if (std.mem.indexOfScalar(?usize, matches[0..i], index) != null)
+                return fieldIdentityError(field.name, "More than one incoming field matches the same stored field.");
+        }
+    }
+    return null;
+}
+
 pub fn isValidIdentifier(s: []const u8) bool {
     if (s.len == 0) return false;
     if (!std.ascii.isAlphabetic(s[0])) return false;
@@ -1054,6 +1112,10 @@ pub fn hasSearchableField(c: Collection) bool {
 pub fn validate(alloc: std.mem.Allocator, c: Collection, errors: *std.ArrayList(ValidationError)) std.mem.Allocator.Error!void {
     try validateCollectionName(alloc, c.name, errors);
     try validateFieldsAndOptions(alloc, c, errors);
+    for (c.fields) |f| {
+        if (isAuthFieldId(c.type, f.id))
+            try errors.append(alloc, fieldIdentityError(f.name, "Field id is reserved for an auth system field."));
+    }
 }
 
 /// Check a canonical stored name independently of an update's ignored rename.
@@ -1098,6 +1160,8 @@ pub fn validateFieldsAndOptions(alloc: std.mem.Allocator, c: Collection, errors:
             if (std.ascii.eqlIgnoreCase(f.name, g.name))
                 try errors.append(alloc, .{ .field = f.name, .code = codes.s(.validation_duplicate_name), .message = "Duplicate field name." });
         }
+        if (fieldIndexById(c.fields[0..i], f.id) != null)
+            try errors.append(alloc, fieldIdentityError(f.name, "Duplicate field id."));
         // At-rest encryption constraints (Theme B1). The comptime `.collections` path
         // enforces these with @compileError; the runtime collections API (superuser
         // create/update) reaches here, so mirror them — otherwise `.encrypted` on a
@@ -1445,7 +1509,7 @@ fn optionsFromValue(alloc: std.mem.Allocator, t: FieldType, opts: Value) !FieldO
 
 fn fieldFromValue(alloc: std.mem.Allocator, v: Value) !Field {
     if (v != .object) return error.InvalidSchema;
-    const id = (try getStr(alloc, v, "id")) orelse return error.InvalidSchema;
+    const id = (try getStr(alloc, v, "id")) orelse "";
     const name = (try getStr(alloc, v, "name")) orelse return error.InvalidSchema;
     const type_v = objGet(v, "type") orelse return error.InvalidSchema;
     if (type_v != .string) return error.InvalidSchema;

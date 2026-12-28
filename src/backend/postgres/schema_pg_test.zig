@@ -54,7 +54,7 @@ fn scalarCount(w: *db.Db, sql: [:0]const u8) !i64 {
     return st.columnInt(0);
 }
 
-test "pg: auth convergence and updates retain main uniqueness" {
+test "pg: startup leaves auth uniqueness alone and an update moves it with the flags" {
     const a = std.testing.allocator;
     var ctx = (try Ctx.open(a, std.testing.io, "auth_unique_main")) orelse return error.SkipZigTest;
     defer ctx.deinit();
@@ -81,19 +81,26 @@ test "pg: auth convergence and updates retain main uniqueness" {
     var changed = [_]schema.Field{ fields[0], fields[1], fields[2] };
     changed[1].unique = false;
     changed[2].unique = true;
-    const updated = try collections.update(a, std.testing.io, w, old.id, .{
+    const def = schema.Collection{
         .id = old.id,
         .name = old.name,
         .type = .auth,
         .fields = &changed,
         .options = .{ .tenant_field = "account", .auth = .{ .identityFields = &.{"slug"} } },
-    });
+    };
+    // Both rows hold the tag 'same'.
+    try std.testing.expectError(error.Constraint, collections.update(a, std.testing.io, w, old.id, def));
+    try std.testing.expectEqual(@as(i64, 3), try scalarCount(w, "SELECT count(*) FROM pg_indexes WHERE schemaname=current_schema() AND tablename='members';"));
+    try w.exec("UPDATE members SET tag=id;");
+    const updated = try collections.update(a, std.testing.io, w, old.id, def);
     defer updated.deinit(a);
-    // main's in-place PG update leaves existing field constraints and identity indexes
-    // alone, and creates the newly configured identity index. Flag changes are metadata only.
+    // The slug's constraint is replaced by the tag's. The removed identity's index stays, and
+    // the newly configured one is created.
     try std.testing.expectEqual(@as(i64, 1), try scalarCount(w, "SELECT count(*) FROM pg_indexes WHERE schemaname=current_schema() AND indexname='idx_auth_members_email';"));
     try std.testing.expectEqual(@as(i64, 4), try scalarCount(w, "SELECT count(*) FROM pg_indexes WHERE schemaname=current_schema() AND tablename='members';"));
-    try w.exec("INSERT INTO members(id,email,username,account,slug,tag) VALUES('c','c@example.com','same','three','third','same');");
+    try std.testing.expectEqual(@as(i64, 1), try scalarCount(w, "SELECT count(*) FROM pg_constraint WHERE conrelid='members'::regclass AND contype='u';"));
+    try w.exec("INSERT INTO members(id,email,username,account,slug,tag) VALUES('c','c@example.com','same','three','third','c');");
+    try std.testing.expectError(error.ExecFailed, w.exec("INSERT INTO members(id,slug,tag) VALUES('d','fourth','c');"));
     try std.testing.expectError(error.ExecFailed, w.exec("INSERT INTO members(id,email,slug) VALUES('d','a@example.com','fourth');"));
 }
 
@@ -450,6 +457,26 @@ test "pg: a consumer .nocase UNIQUE index provisions case-INSENSITIVELY via lowe
 
 test "pg: enabling unique over duplicates returns Constraint and rolls back" {
     try expectUniqueConflict(false);
+}
+
+test "pg: enabling a tenant-scoped unique over one tenant's duplicates names the field" {
+    const a = std.testing.allocator;
+    var ctx = (try Ctx.open(a, std.testing.io, "unique_conflict_tenant")) orelse return error.SkipZigTest;
+    defer ctx.deinit();
+    const w = ctx.w();
+    try migrations.run(w);
+    const collections = @import("../../collections.zig");
+    var fields = [_]schema.Field{
+        .{ .id = "accountid", .name = "account", .options = .{ .text = .{} } },
+        .{ .id = "slugid", .name = "slug", .options = .{ .text = .{} } },
+    };
+    const def = schema.Collection{ .id = "", .name = "tenant_slugs", .fields = &fields, .options = .{ .tenant_field = "account" } };
+    const old = try collections.create(a, std.testing.io, w, def);
+    defer old.deinit(a);
+    try w.exec("INSERT INTO tenant_slugs(id,account,slug) VALUES('a','one','shared'),('b','one','shared');");
+    fields[1].unique = true;
+    try std.testing.expectError(error.Constraint, collections.update(a, std.testing.io, w, old.id, def));
+    try std.testing.expect(std.mem.indexOf(u8, collections.last_rebuild_error, "Collection 'tenant_slugs': field 'slug'") != null);
 }
 
 test "pg: removing tenancy over cross-tenant duplicates returns Constraint and rolls back" {

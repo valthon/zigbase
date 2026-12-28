@@ -272,6 +272,11 @@ pub fn rebuildPlan(alloc: std.mem.Allocator, old: schema.Collection, new: schema
     return rebuildPlanInSchema(alloc, old, new, d, null);
 }
 
+/// Caller owns the temporary SQLite table name.
+pub fn sqliteRebuildTableName(alloc: std.mem.Allocator, table: []const u8) ![]u8 {
+    return alloc.print("{s}__new", .{table});
+}
+
 /// Same ownership as rebuildPlan. PostgreSQL callers resolve the table's namespace
 /// under the schema lock so index drops never resolve through another search_path entry.
 pub fn rebuildPlanInSchema(alloc: std.mem.Allocator, old: schema.Collection, new: schema.Collection, d: dialect.Dialect, namespace: ?[]const u8) ![]const []u8 {
@@ -294,7 +299,7 @@ pub fn rebuildPlanInSchema(alloc: std.mem.Allocator, old: schema.Collection, new
         stmts.deinit(alloc);
     }
 
-    const tmp = try sa.print("{s}__new", .{new.name});
+    const tmp = try sqliteRebuildTableName(sa, new.name);
     var tmp_col = new;
     tmp_col.name = tmp;
     try stmts.append(alloc, try createTableSqlMain(alloc, tmp_col, null, d, &.{}, true));

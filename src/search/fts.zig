@@ -445,7 +445,7 @@ pub fn dropIndexFor(alloc: std.mem.Allocator, w: *db.Db, col: schema.Collection)
 
 /// True iff `a` and `b` produce the same search index: the same table name and the same indexed
 /// columns with the same stable field ids in the same order (the FTS5 column order and the
-/// Postgres tsvector expression order). A new id replaces the column even if its name is unchanged.
+/// Postgres tsvector expression order).
 /// When true, DDL that leaves those columns' names and storage alone keeps the index valid. When
 /// false, the index must be dropped BEFORE the DDL: Postgres refuses to drop or retype a column
 /// its generated tsvector reads, and the SQLite ownership check refuses a shadow table naming a

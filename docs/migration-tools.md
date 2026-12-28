@@ -136,15 +136,22 @@ Rules `dump` applies:
 
 ### Apply semantics
 
-`zigbase schema apply FILE` diffs the document against the live schema and executes the
-difference through the **same validation and DDL path the REST collections API uses** —
-there is no separate migration-only code path that could disagree with what `POST
-/api/collections` would do.
+`zigbase schema apply FILE` diffs the document against the live schema and applies the
+changes through the same validation, field matching and DDL as the REST collections API.
 
-- Collections are **matched by name**; fields within a matched collection are matched by
-  their **stable id** (falling back to name for a field with no id in the document, e.g.
-  hand-written). This is what lets a rename-by-id survive a table rebuild without losing
-  data — see `schema.zig`'s stable-field-id mechanism in the main architecture docs.
+- Collections are **matched by name**. A collection may appear only once in the document,
+  and its name cannot be the ID of a different live collection.
+- Fields within a matched collection are matched by **stored field ID** first. If the
+  incoming ID is omitted, empty or unknown to that collection, apply matches the
+  field by name, ignoring ASCII case. Matched fields keep
+  their stored IDs and values when their names or options change. A rename to a different
+  name needs the stored ID.
+  Stored fields with empty, shared, or auth-reserved IDs are matched by name and get distinct IDs. A document that repeats an ID within a collection is refused,
+  so make the repeated IDs in a dump empty or distinct first.
+- Each stored field can match only one document field. Apply refuses a field whose name
+  and ID match different stored fields. To swap names or reuse an occupied name, first
+  rename the field that occupies it to a free name in a separate apply.
+- To discard a field's values, remove it in one apply with `--allow-destructive` and add it again in the next.
 - A collection **keeps its type.** A document may omit `type` for a collection that already
   exists; one that names another type is refused whole, in `--dry-run` too. A new collection
   without a `type` is a `base` collection.
@@ -278,16 +285,16 @@ never renamed or removed; a new one may be appended.
 | `kind` | Meaning | Destructive? |
 |---|---|---|
 | `create_collection` | A collection in the document doesn't exist live yet. | No |
-| `add_field` | A field in the document is absent from the live collection. | No |
+| `add_field` | A document field has no live match. | No |
 | `modify_field` | A field exists on both sides but differs (options, required, unique, etc. — not type). | No |
-| `rename_field` | Same stable field id, different name. | No |
+| `rename_field` | A matched field changes its column name. | No |
 | `add_index` | An index name in the document isn't defined live. | No |
 | `drop_index` | A live index's name is absent from the document. | No |
 | `modify_rules` | `listRule`/`viewRule`/`createRule`/`updateRule`/`deleteRule` differ. | No |
 | `modify_options` | Collection-level `options` differ (e.g. auth settings). | No |
 | `modify_index` | Same index name on both sides, but its definition differs (columns, `unique`, collation, or `where`). | No |
 | `retype_field` | A field's underlying storage type changed. | **Yes** |
-| `drop_field` | A live field is absent from the document. | **Yes** |
+| `drop_field` | A live field has no match in the document. | **Yes** |
 | `drop_collection` | A live, non-system collection absent from the document, only reported with `--prune`. | **Yes** |
 
 Exactly the last three are destructive (`schema_diff.isDestructive`); `destructive` at

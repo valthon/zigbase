@@ -13,8 +13,7 @@ practice). Every type name, option key, default, and validation rule below match
 When you **create or update** a collection (`POST`/`PATCH /api/collections`), you
 supply the field list under the key **`fields`**. When the server **returns** a
 collection, the same list is exposed under the key **`schema`** (see
-[api.md → Input vs. output shape](api.md#input-vs-output-shape)). The per-field
-object is identical in both directions:
+[api.md → Input vs. output shape](api.md#input-vs-output-shape)). A field has this shape:
 
 ```jsonc
 {
@@ -27,14 +26,25 @@ object is identical in both directions:
 }
 ```
 
+Updates match a field by stored ID first, then by name ignoring ASCII case when the
+ID is omitted, empty or unknown. A match keeps the stored ID and column values.
+To discard a field's values, remove the field in one update and add it again in the next.
+
 `required` and `unique` are common to every type and both default to `false`. A create or
 update that would duplicate a `unique` value is rejected with **`409 Conflict`** (not `500`),
 so a client can tell the conflict apart from a server fault — see [api.md → Records](api.md#records).
+Records without a value (`NULL`) do not collide with each other; an empty string is a value and does.
+If stored records repeat a value in the applicable scope, enabling `unique` on an
+existing field leaves the collection definition, table, and rows unchanged. The
+collections API returns **409 Conflict**. Both the API response and `zigbase schema apply`
+name the collection and field so you can make the values distinct before retrying.
+Turning off `unique` removes every table-wide unique constraint on exactly that column, regardless of its name, on PostgreSQL and SQLite.
 On a tenant-owned base collection (one with a `tenant_field`), `unique` means unique **within each
 tenant**: it is enforced as a composite `UNIQUE (<tenant_field>, <field>)`, so two tenants can
 hold the same value and one tenant's rows never decide another tenant's status codes. The tenant
-field itself, if marked `unique`, stays unique across the table. Auth collections keep all
-unique fields global so identity and email-token lookups remain unambiguous. For a value that must be unique
+field itself, if marked `unique`, stays unique across the table. Unique fields of an auth collection
+are unique across the table even with a `tenant_field`, so identity and email-token lookups remain
+unambiguous. For a value on a base collection that must be unique
 across every tenant, declare a unique index on the field instead (see
 [tenancy.md → Unique fields are per tenant](tenancy.md#unique-fields-are-per-tenant)).
 A third

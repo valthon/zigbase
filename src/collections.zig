@@ -22,6 +22,7 @@ pub threadlocal var last_errors: ?[]const schema.ValidationError = null;
 // Bounded diagnostics, independent of updateImpl's scratch lifetime. Long migration names
 // are shown by prefix; no heap allocation or ownership transfer is needed on an error path.
 threadlocal var rebuild_error_buf: [2048]u8 = undefined;
+/// Empty when the most recent update failed for a reason that names no object.
 pub threadlocal var last_rebuild_error: []const u8 = "";
 
 /// A write scope for one collection's DDL that JOINS an already-open transaction instead of
@@ -87,31 +88,21 @@ pub fn create(alloc: std.mem.Allocator, io: std.Io, w: *db.Db, def: schema.Colle
     defer scratch.deinit();
     const sa = scratch.allocator();
 
-    // assign field ids where empty (on the scratch arena)
-    const fields = try sa.alloc(schema.Field, def.fields.len);
-    for (def.fields, 0..) |f, i| {
-        fields[i] = f;
-        if (f.id.len == 0) {
-            var fid = id.fieldId(io);
-            fields[i].id = try sa.dupe(u8, &fid);
-        }
-    }
-    var col = def;
-    col.fields = fields;
-    var cid = id.collectionId(io);
-    col.id = try sa.dupe(u8, &cid);
-
-    // validate. `errs` escapes via `last_errors` (read by the API layer after return) as an OWNED
-    // slice on `alloc`, so the caller can free it on a non-arena allocator; `toOwnedSlice` shrinks
-    // the ArrayList buffer to exactly its length. `errdefer` covers the OOM edge and any later
-    // error (where `errs` is empty, so deinit is a no-op).
     var errs: std.ArrayList(schema.ValidationError) = .empty;
     errdefer errs.deinit(alloc);
-    try schema.validate(alloc, col, &errs);
+    try schema.validate(alloc, def, &errs);
     if (errs.items.len > 0) {
         last_errors = try errs.toOwnedSlice(alloc);
         return error.Validation;
     }
+
+    const fields = try sa.alloc(schema.Field, def.fields.len);
+    @memcpy(fields, def.fields);
+    try fillFieldIds(sa, io, fields, &.{}, &.{});
+    var col = def;
+    col.fields = fields;
+    var cid = id.collectionId(io);
+    col.id = try sa.dupe(u8, &cid);
 
     // reject duplicate collection name up front (→ 409 instead of a raw DbError → 500)
     if ((try get(sa, w, def.name)) != null) return error.Conflict;
@@ -145,8 +136,8 @@ pub fn create(alloc: std.mem.Allocator, io: std.Io, w: *db.Db, def: schema.Colle
     // Return a fully-owned reload on `alloc`. The just-persisted row round-trips through
     // toJson/fromJson to the same shape the former hand-assembled `full` had (now including
     // real created/updated timestamps), but every string/slice is owned — a non-arena caller
-    // can `deinit` it. The reload keys on the generated collection id.
-    return (try get(alloc, w, col.id)).?;
+    // can `deinit` it.
+    return (try getByName(alloc, w, col.name)).?;
 }
 
 /// Returns a copy of `col` where each relation field's targetCollectionId is replaced by the
@@ -325,7 +316,11 @@ pub fn list(alloc: std.mem.Allocator, w: *db.Db) EngineError![]schema.Collection
 }
 
 pub fn update(alloc: std.mem.Allocator, io: std.Io, w: *db.Db, id_or_name: []const u8, newdef: schema.Collection) EngineError!schema.Collection {
-    return updateImpl(alloc, io, w, id_or_name, newdef, null);
+    return updateImpl(alloc, io, w, id_or_name, newdef, null, get);
+}
+
+pub fn updateByName(alloc: std.mem.Allocator, io: std.Io, w: *db.Db, name: []const u8, newdef: schema.Collection) EngineError!schema.Collection {
+    return updateImpl(alloc, io, w, name, newdef, null, getByName);
 }
 
 /// Provisioning may plan an additive rebuild before another process changes the
@@ -333,11 +328,37 @@ pub fn update(alloc: std.mem.Allocator, io: std.Io, w: *db.Db, id_or_name: []con
 /// the rebuild, before issuing DDL. Keep update()'s FK and savepoint ownership:
 /// wrapping it in a new outer transaction would defeat SQLite's FK pause.
 pub fn updateWithExpectedDefinition(alloc: std.mem.Allocator, io: std.Io, w: *db.Db, id_or_name: []const u8, newdef: schema.Collection, expected: schema.Collection) EngineError!schema.Collection {
-    return updateImpl(alloc, io, w, id_or_name, newdef, expected);
+    // Provisioning builds its definition from the live snapshot. Omit unusable
+    // ids copied from that snapshot before validating the update.
+    const fields = try alloc.dupe(schema.Field, newdef.fields);
+    defer alloc.free(fields);
+    for (expected.fields, 0..) |old_field, i| {
+        if (!schema.storedFieldNeedsId(expected, i)) continue;
+        for (fields) |*f| {
+            if (std.mem.eql(u8, f.name, old_field.name) and std.mem.eql(u8, f.id, old_field.id)) f.id = "";
+        }
+    }
+    var desired = newdef;
+    desired.fields = fields;
+    return updateImpl(alloc, io, w, id_or_name, desired, expected, get);
 }
 
-fn updateImpl(alloc: std.mem.Allocator, io: std.Io, w: *db.Db, id_or_name: []const u8, newdef: schema.Collection, expected: ?schema.Collection) EngineError!schema.Collection {
+/// Allocate ids for new fields on the caller's scratch arena. A generated id
+/// must not accidentally retain an omitted field's column.
+fn fillFieldIds(sa: std.mem.Allocator, io: std.Io, fields: []schema.Field, stored: []const schema.Field, incoming: []const schema.Field) !void {
+    for (fields) |*field| {
+        if (field.id.len != 0) continue;
+        var candidate = id.fieldId(io);
+        while (schema.fieldIndexById(stored, &candidate) != null or
+            schema.fieldIndexById(incoming, &candidate) != null or schema.fieldIndexById(fields, &candidate) != null)
+            candidate = id.fieldId(io);
+        field.id = try sa.dupe(u8, &candidate);
+    }
+}
+
+fn updateImpl(alloc: std.mem.Allocator, io: std.Io, w: *db.Db, key: []const u8, newdef: schema.Collection, expected: ?schema.Collection, comptime lookup: @TypeOf(get)) EngineError!schema.Collection {
     last_errors = null;
+    last_rebuild_error = "";
 
     // Like create(): everything except the validation errors (via `last_errors`) and the final
     // fully-owned reload is scratch on `sa` and reclaimed on return — the existing-collection load,
@@ -347,17 +368,7 @@ fn updateImpl(alloc: std.mem.Allocator, io: std.Io, w: *db.Db, id_or_name: []con
     defer scratch.deinit();
     const sa = scratch.allocator();
 
-    // assign ids to new fields lacking one; preserve existing ids (all on the scratch arena)
-    const fields = try sa.alloc(schema.Field, newdef.fields.len);
-    for (newdef.fields, 0..) |f, i| {
-        fields[i] = f;
-        if (f.id.len == 0) {
-            var fid = id.fieldId(io);
-            fields[i].id = try sa.dupe(u8, &fid);
-        }
-    }
     var newc = newdef;
-    newc.fields = fields;
     // An update ignores an incoming rename. Validate its fields/options now;
     // the canonical stored name is checked after loading metadata under lock.
 
@@ -395,7 +406,7 @@ fn updateImpl(alloc: std.mem.Allocator, io: std.Io, w: *db.Db, id_or_name: []con
     // Every input to the rebuild plan, including relation target names, must
     // come from this locked snapshot. A pre-lock read could observe an interim
     // definition even when another writer restores the expected one (ABA).
-    const old = (try get(sa, w, id_or_name)) orelse return error.NotFound;
+    const old = (try lookup(sa, w, key)) orelse return error.NotFound;
     try validateStoredName(alloc, old.name);
     // The type decides which columns and constraints the engine owns, and `updateRow` never
     // writes it: a definition of another type would rebuild the table for a collection that
@@ -404,6 +415,31 @@ fn updateImpl(alloc: std.mem.Allocator, io: std.Io, w: *db.Db, id_or_name: []con
         last_errors = try alloc.dupe(schema.ValidationError, &.{schema.type_change});
         return error.Validation;
     }
+    const matches = try sa.alloc(?usize, newdef.fields.len);
+    if (schema.matchUpdateFields(old, newdef.fields, matches)) |problem| {
+        last_errors = try alloc.dupe(schema.ValidationError, &.{problem});
+        return error.Validation;
+    }
+    const fields = try sa.dupe(schema.Field, newdef.fields);
+    const old_fields = try sa.dupe(schema.Field, old.fields);
+    for (old_fields, 0..) |*field, i| {
+        if (schema.storedFieldNeedsId(old, i)) field.id = "";
+    }
+    for (fields, matches) |*field, matched| {
+        if (matched) |i| {
+            if (old_fields[i].id.len != 0) field.id = old_fields[i].id;
+        }
+        if (newc.type == .auth and schema.fieldIndexById(schema.authSystemFields(), field.id) != null) field.id = "";
+    }
+    try fillFieldIds(sa, io, fields, old.fields, newdef.fields);
+    // Give each retained source column the saved id from the shared match.
+    // Unmatched legacy columns have an empty id, which no destination can use.
+    for (fields, matches) |field, matched| {
+        if (matched) |i| old_fields[i].id = field.id;
+    }
+    var mapped_old = old;
+    mapped_old.fields = old_fields;
+    newc.fields = fields;
     newc.id = try sa.dupe(u8, old.id);
     newc.name = try sa.dupe(u8, old.name);
     // Only desired identities will trust these names. Removed identities instead
@@ -438,10 +474,10 @@ fn updateImpl(alloc: std.mem.Allocator, io: std.Io, w: *db.Db, id_or_name: []con
         const desired_indexes = try declaredIndexesWithoutIdentityReplacements(sa, w, old, ddl_new.indexes);
 
         const migration_objects = if (d.kind == .sqlite)
-            try preflightTableObjects(&scratch, w, old, ddl_new, foreign)
+            try preflightTableObjects(&scratch, w, mapped_old, ddl_new, foreign)
         else
             &[_]TableObject{};
-        var plan_old = old;
+        var plan_old = mapped_old;
         var plan_new = ddl_new;
         if (d.kind == .postgres) {
             // The pure DDL planner cannot classify catalog ownership. Remove migration
@@ -468,12 +504,20 @@ fn updateImpl(alloc: std.mem.Allocator, io: std.Io, w: *db.Db, id_or_name: []con
         if (d.kind == .postgres and !fts.sameSearchColumns(old, newc)) try fts.dropIndexFor(sa, w, old);
         const namespace = if (d.kind == .postgres) try tableNamespacePg(sa, w, old.name) else null;
         const plan = try ddl.rebuildPlanInSchema(sa, plan_old, plan_new, d, namespace);
-        for (plan) |stmt| try w.exec(try sa.dupeSentinel(u8, stmt, 0));
+        for (plan) |stmt| {
+            const sql = try sa.dupeSentinel(u8, stmt, 0);
+            w.exec(sql) catch |err| {
+                if (d.kind == .sqlite and err == error.ExecFailed) {
+                    if (try sqliteRebuildUniqueField(sa, w, plan_new)) |field|
+                        return repeatedUniqueValues(newc.name, field);
+                }
+                return err;
+            };
+        }
         // Postgres alters in place, so its field-level unique constraints converge from the
         // catalog: scope changes, unique toggles, and a collection made (un)tenant-owned (#498).
-        if (d.kind == .postgres and newc.type != .auth) {
-            try reconcileUniqueConstraintsPg(sa, w, old, newc_full);
-        }
+        // Auth fields are always table-wide; identity uniqueness is the separate partial index.
+        if (d.kind == .postgres) try reconcileUniqueConstraintsPg(sa, w, mapped_old, newc_full);
         if (newc.type == .auth) {
             for (newc.options.auth.identityFields) |idf| {
                 try identity_index.ensure(sa, w, newc.name, idf);
@@ -491,7 +535,7 @@ fn updateImpl(alloc: std.mem.Allocator, io: std.Io, w: *db.Db, id_or_name: []con
     }
     // Materialize the owned result before committing. An allocator failure in
     // get() must roll back the rebuild rather than report failure after a write.
-    const result = (try get(alloc, w, old.id)).?;
+    const result = (try getByName(alloc, w, old.name)).?;
     errdefer result.deinit(alloc);
     try tx.commit();
     return result;
@@ -790,9 +834,11 @@ fn reconcileIndexes(alloc: std.mem.Allocator, w: *db.Db, old: schema.Collection,
     if (std.mem.eql(u8, old_json, new_json)) return;
     var newc = desired;
     var user_fields: std.ArrayList(schema.Field) = .empty;
-    for (desired.fields) |field| {
+    for (desired.fields, 0..) |field, i| {
         if (schema.isSystemFieldName(field.name)) continue;
-        try user_fields.append(sa, field);
+        var for_validation = field;
+        if (schema.storedFieldNeedsId(desired, i)) for_validation.id = "";
+        try user_fields.append(sa, for_validation);
     }
     newc.fields = user_fields.items;
     // Reserved names are hidden from field validation, which would refuse a stored
@@ -931,6 +977,14 @@ fn indexEql(a: schema.Index, b: schema.Index) bool {
 }
 
 pub fn delete(alloc: std.mem.Allocator, w: *db.Db, id_or_name: []const u8) EngineError!void {
+    return deleteImpl(alloc, w, id_or_name, get);
+}
+
+pub fn deleteByName(alloc: std.mem.Allocator, w: *db.Db, name: []const u8) EngineError!void {
+    return deleteImpl(alloc, w, name, getByName);
+}
+
+fn deleteImpl(alloc: std.mem.Allocator, w: *db.Db, key: []const u8, comptime lookup: @TypeOf(get)) EngineError!void {
     // delete() returns nothing, so every allocation here is scratch — the target/collection loads
     // and the DROP/DELETE SQL. Reclaim them via a child arena so the call is leak-correct under
     // any allocator.
@@ -938,7 +992,7 @@ pub fn delete(alloc: std.mem.Allocator, w: *db.Db, id_or_name: []const u8) Engin
     defer scratch.deinit();
     const sa = scratch.allocator();
 
-    const target = (try get(sa, w, id_or_name)) orelse return error.NotFound;
+    const target = (try lookup(sa, w, key)) orelse return error.NotFound;
     // refuse if another collection has a relation targeting this one
     const all = try list(sa, w);
     for (all) |c| {
@@ -1576,14 +1630,36 @@ fn uniqueScopeDriftSqlite(alloc: std.mem.Allocator, w: *db.Db, col: schema.Colle
     return false;
 }
 
+/// Match the exact key SQLite reports for the copy into the rebuild table. Its
+/// field constraints are the only UNIQUE keys there (the id is a PRIMARY KEY).
+/// Explicit indexes are built later, on the final table.
+fn sqliteRebuildUniqueField(alloc: std.mem.Allocator, w: *db.Db, col: schema.Collection) std.mem.Allocator.Error!?[]const u8 {
+    const sqlite = if (comptime @import("build_options").postgres) &w.sqlite else w;
+    const message = sqlite.uniqueConstraintError() orelse return null;
+    const columns = std.mem.cutPrefix(u8, message, "UNIQUE constraint failed: ") orelse return null;
+    const table = try ddl.sqliteRebuildTableName(alloc, col.name);
+    defer alloc.free(table);
+    for (col.fields) |f| {
+        const key = switch (schema.uniqueScope(col, f)) {
+            .none => continue,
+            .global => try alloc.print("{s}.{s}", .{ table, f.name }),
+            .tenant => try alloc.print("{s}.{s}, {s}.{s}", .{ table, col.options.tenant_field.?, table, f.name }),
+        };
+        defer alloc.free(key);
+        if (std.mem.eql(u8, columns, key)) return f.name;
+    }
+    return null;
+}
+
 /// Converge Postgres table `new.name`'s field-level unique constraints on `new`'s flags (#498),
 /// after its columns have been altered to match `new`.
 ///   - A tenant-scoped field loses any table-wide constraint on its column and gains
 ///     `UNIQUE (<tenant_field>, <field>)`. Dropping a unique constraint only loosens it, and the
 ///     composite cannot fail where the table-wide one held, so this is safe on live data.
 ///   - With `old` (a definition change), a field that stops being tenant-scoped loses the
-///     composite it had, and a field that becomes table-wide unique gains its column constraint
-///     (which fails, rolling the update back, if existing rows already repeat a value).
+///     composite it had, and a field that becomes table-wide unique gains its column constraint.
+///     That fails, rolling the update back, if existing rows already repeat a value;
+///     `last_rebuild_error` then names the field.
 ///     Without `old` (startup convergence) only the first rule applies: nothing is added that
 ///     live data could refuse.
 fn reconcileUniqueConstraintsPg(alloc: std.mem.Allocator, w: *db.Db, old: ?schema.Collection, new: schema.Collection) EngineError!void {
@@ -1606,6 +1682,15 @@ fn reconcileUniqueConstraintsPg(alloc: std.mem.Allocator, w: *db.Db, old: ?schem
             };
         }
     }.drop;
+    const addUnique = struct {
+        /// The unique field is the last of `cols`.
+        fn add(a: std.mem.Allocator, conn: *db.Db, table: []const u8, cols: []const []const u8) EngineError!void {
+            run(a, conn, try ddl.addUniqueConstraintSql(a, table, cols)) catch |err| return switch (err) {
+                error.Constraint => repeatedUniqueValues(table, cols[cols.len - 1]),
+                else => err,
+            };
+        }
+    }.add;
     for (new.fields) |nf| {
         const scope = schema.uniqueScope(new, nf);
         const prev: ?schema.Field = if (old) |o| for (o.fields) |of| {
@@ -1616,7 +1701,7 @@ fn reconcileUniqueConstraintsPg(alloc: std.mem.Allocator, w: *db.Db, old: ?schem
         if (scope == .tenant or (scope != .global and prev_scope == .global))
             try dropMatching(alloc, w, cons, new.name, &.{nf.name});
         if (scope == .global and prev_scope != null and prev_scope.? != .global and !hasConstraint(cons, &.{nf.name}, true))
-            try run(alloc, w, try ddl.addUniqueConstraintSql(alloc, new.name, &.{nf.name}));
+            try addUnique(alloc, w, new.name, &.{nf.name});
 
         // The composite the old definition implied, under its tenant column's CURRENT name.
         if (prev_scope == .tenant) old_tf: {
@@ -1632,7 +1717,7 @@ fn reconcileUniqueConstraintsPg(alloc: std.mem.Allocator, w: *db.Db, old: ?schem
             const cols = [_][]const u8{ new.options.tenant_field.?, nf.name };
             if (!hasConstraint(cons, &cols, true)) {
                 std.log.info("provision: collection '{s}' scoping unique field '{s}' to '{s}'", .{ new.name, nf.name, cols[0] });
-                try run(alloc, w, try ddl.addUniqueConstraintSql(alloc, new.name, &cols));
+                try addUnique(alloc, w, new.name, &cols);
             }
         }
     }
@@ -1643,7 +1728,7 @@ fn reconcileUniqueConstraintsPg(alloc: std.mem.Allocator, w: *db.Db, old: ?schem
 /// table-wide: Postgres swaps the constraints in place, SQLite rebuilds the table (the only way
 /// it can drop an inline column constraint). A no-op for a collection that already matches, so
 /// it is safe on every boot and under concurrent boots (the rebuild re-checks under the lock).
-/// Auth collections verify/restore their configured identity indexes only.
+/// Auth collections have no tenant-scoped fields; they verify/restore their identity indexes only.
 pub fn ensureUniqueScopes(alloc: std.mem.Allocator, io: std.Io, w: *db.Db, name: []const u8) EngineError!void {
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
@@ -1705,7 +1790,7 @@ fn checkSqliteRebuild(alloc: std.mem.Allocator, w: *db.Db, old: schema.Collectio
     var shadow = try w.prepare("SELECT name FROM sqlite_temp_schema WHERE type IN ('table','view','index') AND (name=?1 COLLATE NOCASE OR name=?2 COLLATE NOCASE) LIMIT 1;");
     defer shadow.finalize();
     try shadow.bindText(1, old.name);
-    try shadow.bindText(2, try alloc.print("{s}__new", .{old.name}));
+    try shadow.bindText(2, try ddl.sqliteRebuildTableName(alloc, old.name));
     if (try shadow.step()) return unsafeSqliteRebuild(old.name, shadow.columnText(0), "shadowing TEMP object");
     var cols = try w.prepare("SELECT name, type, \"notnull\", pk, hidden FROM pragma_table_xinfo(?1);");
     defer cols.finalize();
@@ -1800,6 +1885,12 @@ fn unsafeSqliteRebuild(table: []const u8, object: []const u8, reason: []const u8
     last_rebuild_error = std.mem.print(&rebuild_error_buf, "Collection '{s}': {s} '{s}'; use an explicit migration before changing the collection.", .{ table[0..@min(table.len, 256)], reason, object[0..@min(object.len, 768)] }) catch unreachable;
     std.log.warn("{s}", .{last_rebuild_error});
     return error.UnsafeSqliteRebuild;
+}
+
+fn repeatedUniqueValues(table: []const u8, field: []const u8) error{Constraint} {
+    last_rebuild_error = std.mem.print(&rebuild_error_buf, "Collection '{s}': field '{s}' is unique, but stored records repeat a value; make the values distinct, then retry.", .{ table[0..@min(table.len, 256)], field[0..@min(field.len, 256)] }) catch unreachable;
+    std.log.warn("{s}", .{last_rebuild_error});
+    return error.Constraint;
 }
 
 fn migrationObjectConflict(object: []const u8, column: []const u8) error{MigrationObjectConflict} {
@@ -2070,8 +2161,11 @@ test "owned update result allocation failure rolls back rebuild and generation" 
         desired.fields = &.{ original.fields[0], .{ .id = "extra_id", .name = "extra", .options = .{ .text = .{} } } };
         // Measure the successful path, then fail its last allocation: the owned
         // reload after the DDL and metadata writes, rather than an early preflight.
+        // Refuse in-place growth: whether it succeeds depends on the heap layout, which
+        // would make the two runs allocate a different number of times.
         var failing = std.testing.FailingAllocator.init(a, .{
             .fail_index = if (fail_last) allocations - 1 else std.math.maxInt(usize),
+            .resize_fail_index = 0,
         });
         const fa = failing.allocator();
         if (fail_last) {
