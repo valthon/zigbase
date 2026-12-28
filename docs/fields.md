@@ -597,5 +597,3 @@ relation-traversal rule patterns are in
 
 See also: [recipes.md](recipes.md) · [tutorial.md](tutorial.md) ·
 [api.md](api.md) · [framework.md](framework.md)
-</content>
-</invoke>

@@ -457,11 +457,13 @@ For raw SQL on a migration-owned table, acquire the pooled writer directly:
 
 ---
 
-## Frontend (Zigapagos v0.5.0 islands)
+## Frontend (Zigapagos v0.7.0 islands)
 
 `frontend/` is a Zigapagos site with `@z/runtime` islands. The release command is
 pinned through [`scripts/zigapagos.sh`](../../scripts/zigapagos.sh), and its output
-continues to land in `frontend/dist` for the comptime static-directory proof:
+continues to land in `frontend/dist` for the comptime static-directory proof.
+[`z-runtime.config.json`](frontend/z-runtime.config.json) allows the islands to import
+`@zigbase/client`, which the generated client needs; Zigapagos refuses any other package.
 
 `zigapagos doctor` reports the expected dangling-link warnings for `/_/` and the
 Google OAuth authorize route because those paths are supplied dynamically by the
@@ -699,7 +701,7 @@ Two indexes are provisioned at startup via comptime `.indexes`:
 ## Building and running
 
 ```sh
-# 1. Validate and build the pinned Zigapagos v0.5.0 frontend
+# 1. Validate and build the pinned Zigapagos v0.7.0 frontend
 cd frontend
 ../../../scripts/zigapagos.sh validate --format=json
 ./build.sh

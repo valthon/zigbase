@@ -377,11 +377,12 @@ other field, such as a `bool` `locked`, needs a `beforeUpdate` hook that refuses
 The claim rule, for a text field `owner` that is created as `""`:
 
 ```jsonc
-"updateRule": "@request.auth.id = owner || (owner = \"\" && @request.auth.id != \"\")"
+"updateRule": "@request.auth.id = owner || (owner = \"\" && @request.data.owner = @request.auth.id)"
 ```
 
-Until a record is claimed, anyone signed in may also change its other fields. The route
-has neither limit:
+Before a record is claimed, the rule accepts only a request that claims it for the caller.
+That request may change other fields too, and the owner cannot set `owner` back to `""`. A
+route can write `owner` alone, and can also claim a record whose `owner` was never set:
 
 ```zig
 const ClaimNote = struct { id: []const u8, user_id: []const u8 };

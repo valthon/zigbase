@@ -235,7 +235,7 @@ the collection change without modifying that object. See [identity index adoptio
 
 OpenAPI exposes `x-zigbase-unique-scope` (`tenant` or `global`) beside `x-zigbase-unique`;
 tenant scope also includes `x-zigbase-unique-tenant-field`. The admin schema editor shows
-“per tenant (<field>)” or “global” beside the uniqueness checkbox. Explicit indexes may impose
+“per tenant (`<field>`)” or “global” beside the uniqueness checkbox. Explicit indexes may impose
 additional uniqueness constraints independently of these field hints.
 
 ## Escaping the scope

@@ -1,0 +1,5 @@
+{
+  "islandImports": {
+    "firstParty": ["@zigbase/client"]
+  }
+}
