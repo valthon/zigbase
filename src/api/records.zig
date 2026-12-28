@@ -4119,12 +4119,16 @@ test "update: a record can be given away when the rule accepts the updated row" 
 }
 
 test "update: an unowned record is claimed only by a rule that says so" {
-    const t = try StoredRowEnv.init("@request.auth.id = owner || (owner = \"\" && @request.auth.id != \"\")", .{});
+    const t = try StoredRowEnv.init("@request.auth.id = owner || (owner = \"\" && @request.data.owner = @request.auth.id)", .{});
     defer t.env.deinit();
     try t.expectRefusedLikeMissing(t.other_token, try t.owned("owner", t.other_id));
     const su = try t.env.mintSuperuserBearer();
     try std.testing.expectEqual(@as(u16, 200), (try t.patch(su, "n1", "{\"owner\":\"\"}")).status);
-    try std.testing.expectEqual(@as(u16, 404), (try t.patch("", "n1", "{\"title\":\"x\"}")).status);
+    // Only a request that claims the record for its caller is accepted.
+    for ([_][]const u8{ "{\"title\":\"x\"}", "{\"title\":\"x\",\"owner\":\"\"}", try t.owned("owner", t.owner_id) }) |body| {
+        try std.testing.expectEqual(@as(u16, 404), (try t.patch(t.other_token, "n1", body)).status);
+        try std.testing.expectEqual(@as(u16, 404), (try t.patch("", "n1", body)).status);
+    }
     try std.testing.expectEqual(@as(u16, 200), (try t.patch(t.other_token, "n1", try t.owned("owner", t.other_id))).status);
     try std.testing.expectEqual(@as(u16, 404), (try t.patch(t.owner_token, "n1", try t.owned("owner", t.owner_id))).status);
 }
