@@ -262,7 +262,7 @@ The list endpoint supports two pagination styles: **offset** (`page`/`perPage`) 
 | `filter` | — | Filter expression (see [Filter grammar](#filter-grammar)). |
 | `sort` | — | Sort spec (see [sort](#sort)). In cursor mode this defines the keyset order; `id` is auto-appended as a tiebreaker. |
 | `search` | — | Full-text search terms (alias `q`). Matches `searchable` fields; results are ranked by relevance (see [Search](#search)). |
-| `vector` | — | Nearest-neighbor search (opt-in `-Dvector` build only); `<field>[:cosine|:l2]:<json-embedding>` (see [Search](#search)). |
+| `vector` | — | Nearest-neighbor search (opt-in `-Dvector` build only); `<field>[:cosine\|:l2]:<json-embedding>` (see [Search](#search)). |
 | `expand` | — | Relation expansion (see [expand](#expand)). Works in both modes. |
 | `fields` | — | Response projection: comma-separated dot-paths select which keys are returned (see [fields](#fields)). Works in both modes; also on the single-record `view` endpoint. |
 

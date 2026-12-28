@@ -383,4 +383,3 @@ The `validateBooking` before-hook is shown in full in
   [framework.md](framework.md)
 - **The worked, buildable example:** [`examples/blog/`](../examples/blog/)
 - **Caveats:** [KNOWN_LIMITATIONS.md](../KNOWN_LIMITATIONS.md)
-</content>
