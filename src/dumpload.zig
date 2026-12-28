@@ -314,10 +314,8 @@ fn provisionRecordTables(a: std.mem.Allocator, target: *db.Db, src_cols: []const
             };
             continue;
         }
-        // For auth collections, materialize the injected system columns (passwordHash/tokenKey/…)
-        // exactly as `collections.create` does, so the physical table matches.
-        const full = try schema.injectAuthFields(a, col);
-        const ddl_col = try resolveRelationTargets(a, full, id_to_name);
+        // collections.list already materialized the auth system columns.
+        const ddl_col = try resolveRelationTargets(a, col, id_to_name);
         const skip: []const []const u8 = if (defer_cycle_fks) try cycleFieldNames(a, plan.cycle_edges, src_cols, idx) else &.{};
         try target.exec(try a.dupeSentinel(u8, try ddl.createTableSql(a, ddl_col, null, d, skip), 0));
         for (col.indexes) |ix| target.exec(try a.dupeSentinel(u8, try ddl.createIndexSql(a, col.name, ix, d), 0)) catch |e| {
@@ -840,6 +838,74 @@ test "dumpload: copies system + a user collection's records SQLite->SQLite" {
     defer cs.finalize();
     try std.testing.expect(try cs.step());
     try std.testing.expectEqualStrings(src_col_id, cs.columnText(0));
+}
+
+fn copyAuthTable(comptime pg: bool) !void {
+    if (pg and !@import("build_options").postgres) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var source = try db.Db.openMemory();
+    defer source.close();
+    try migrations.run(&source);
+    const col = try collections.create(a, io, &source, .{
+        .id = "",
+        .name = "members",
+        .type = .auth,
+        .fields = &.{.{ .id = "f1", .name = "slug", .unique = true, .options = .{ .text = .{} } }},
+        .options = .{ .auth = .{ .identityFields = &.{ "email", "username" } } },
+    });
+    defer col.deinit(a);
+    const crypto = @import("crypto.zig");
+    const password = "migration-test-password";
+    const hash = try crypto.hashPassword(io, a, password);
+    defer a.free(hash);
+    {
+        var insert = try source.prepare(
+            \\INSERT INTO members(id,email,username,"passwordHash",slug) VALUES
+            \\ ('r1','one@example.test','one',?1,'first'),
+            \\ ('r2','two@example.test','two',?1,'second');
+        );
+        defer insert.finalize();
+        try insert.bindText(1, hash);
+        _ = try insert.step();
+    }
+
+    var target = if (pg) blk: {
+        const url = std.testing.environ.getPosix("ZIGBASE_PG_TEST_URL") orelse return error.SkipZigTest;
+        break :blk try db.Db.openPostgres(a, io, url);
+    } else try db.Db.openMemory();
+    defer target.close();
+    if (pg) try target.exec("CREATE SCHEMA zb_import_auth; SET search_path TO zb_import_auth;");
+    defer if (pg) target.exec("DROP SCHEMA zb_import_auth CASCADE;") catch |err| {
+        std.log.warn("auth import test cleanup failed: {s}", .{@errorName(err)});
+    };
+    const report = try run(a, &source, &target, .{});
+    defer report.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), report.collections_provisioned);
+    var rows = try target.prepare(
+        \\SELECT id, "passwordHash", slug FROM members ORDER BY id;
+    );
+    defer rows.finalize();
+    for ([_][]const u8{ "r1", "r2" }, [_][]const u8{ "first", "second" }) |id, slug| {
+        try std.testing.expect(try rows.step());
+        try std.testing.expectEqualStrings(id, rows.columnText(0));
+        try std.testing.expect(crypto.verifyPassword(io, a, rows.columnText(1), password));
+        try std.testing.expectEqualStrings(slug, rows.columnText(2));
+    }
+    try std.testing.expect(!try rows.step());
+    for (col.options.auth.identityFields) |field|
+        try std.testing.expect(try @import("auth_identity_index.zig").verify(a, &target, col.name, field));
+    var duplicate = try target.prepare("INSERT INTO members(id,slug) VALUES ('r3','first');");
+    defer duplicate.finalize();
+    try std.testing.expectError(error.Constraint, duplicate.step());
+}
+
+test "dumpload provisions and copies a user auth table on SQLite" {
+    try copyAuthTable(false);
+}
+
+test "dumpload provisions and copies a user auth table on PostgreSQL" {
+    try copyAuthTable(true);
 }
 
 test "dumpload: refuses a non-empty target without force" {

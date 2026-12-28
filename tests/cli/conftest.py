@@ -1,4 +1,8 @@
 import json, os, pathlib, shutil, socket, subprocess, tempfile, time
+from contextlib import contextmanager
+import urllib.error
+import urllib.request
+
 import pytest
 from _bin import resolve_binary
 
@@ -115,3 +119,54 @@ def wait_running(binary, data_dir, timeout_s=20.0):
 
     assert wait_until(ready, timeout_s=timeout_s), f"never reached .running: {result}"
     return result["st"], result["code"]
+
+
+@contextmanager
+def serve(binary, data_dir, db_url=""):
+    data_dir.mkdir(exist_ok=True)
+    log_path = data_dir / "server.log"
+    port = free_port()
+    env = clean_env({
+        "ZIGBASE_DB_URL": db_url,
+        "ZIGBASE_HTTP_HOST": "127.0.0.1",
+        "ZIGBASE_HTTP_PORT": str(port),
+        "ZIGBASE_SERVE_BACKGROUND": "0",
+    })
+    with log_path.open("wb") as log, subprocess.Popen(
+        [binary, "serve", "--data-dir", str(data_dir), "--insecure-cookies"],
+        env=env, stdout=log, stderr=subprocess.STDOUT,
+    ) as process:
+        try:
+            wait_running(binary, str(data_dir))
+            yield f"http://127.0.0.1:{port}/api"
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=10)
+
+
+def request(api, method, path, body=None, token=None):
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(
+        api + path, None if body is None else json.dumps(body).encode(),
+        headers, method=method,
+    )
+    try:
+        response = urllib.request.urlopen(req, timeout=10)
+    except urllib.error.HTTPError as error:
+        response = error
+    with response:
+        return response.status, json.load(response)
+
+
+def login(api, collection, identity, password):
+    status, result = request(api, "POST", f"/collections/{collection}/auth-with-password", {
+        "identity": identity, "password": password,
+    })
+    assert status == 200, result
+    return result

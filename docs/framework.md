@@ -4903,12 +4903,13 @@ What it does:
 1. **Provisions the equivalent schema** on the target via the same code paths the server
    uses — it runs the system migrations, then creates each collection's record table
    (with indexes and relation foreign keys) from the source's `_collections` metadata.
-   This includes collections you created at runtime via the admin UI, not just comptime
-   ones.
+   This includes auth collections created at runtime, with their identity indexes
+   and unique field constraints.
 2. **Bulk-loads every row atomically.** The entire data load runs in **one transaction**,
    so a mid-migration failure rolls the target back to a clean state (schema present, zero
    migrated rows) rather than leaving it half-populated. It **preserves record ids,
-   timestamps, and `_collections` metadata** (collection ids survive verbatim). The target's
+   timestamps, password hashes, and `_collections` metadata** (collection ids survive
+   verbatim). Users can still sign in with their existing passwords. The target's
    freshly-applied `_migrations` ledger is **not** overwritten, and server-generated columns
    (the Postgres `_migrations` identity PK and `_events._seq`) are regenerated.
 3. **Carries encrypted-field envelopes verbatim.** Encrypted cells are backend-neutral
