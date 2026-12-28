@@ -40,7 +40,7 @@ pub const override_prefixes: []const []const u8 = &.{ "flag:", "exp:" };
 /// Real-time staleness bound (milliseconds) for cross-instance coherence. A published
 /// snapshot older than this is re-scanned even with an unchanged version, so another
 /// instance's override write self-heals within the window. Named constant; the per-cache
-/// `ttl_ms` field defaults to it and is overridable (a test sets a tiny TTL).
+/// `ttl_ms` field defaults to it and is overridable (a test sets its own).
 ///
 /// This is a REAL-TIME bound: it is measured on a MONOTONIC clock (`std.Io.Clock.awake`),
 /// NOT wall-clock and NOT the framework's `ZIGBASE_FAKE_NOW` logical clock — a frozen test
@@ -314,7 +314,8 @@ test "feature_cache: an entry older than the TTL is re-scanned (cross-instance s
     var d = try testDb();
     defer d.close();
     var cache = FeatureOverrideCache.init(testing.allocator);
-    cache.ttl_ms = 5; // tiny injected TTL
+    // Wide enough that a slow machine stays inside it; the entry is aged by hand below.
+    cache.ttl_ms = 600_000;
     defer cache.deinit();
 
     const data = dataFor(&d, a);
