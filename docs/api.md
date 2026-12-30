@@ -132,6 +132,10 @@ Collection management endpoints are **superuser-only**.
 `type` is `base` (the default) or `auth`, and is set when the collection is created. A
 PATCH may omit it; one that names another type is refused with `400` and changes nothing.
 
+Auth collections accept echoed system fields with a matching, empty or omitted ID.
+A reserved name paired with a different nonempty ID returns `400` with
+`validation_reserved_name`. `schema apply` reports the same validation code, including on dry runs.
+
 On **input** (POST/PATCH), the field list is supplied under the key `fields`.
 On **output**, the serialized collection exposes the field list under the key
 `schema`:

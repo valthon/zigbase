@@ -361,3 +361,25 @@ def test_apply_repairs_empty_and_auth_reserved_stored_ids(binary, tmp_path, data
     assert again.returncode == 0, again.stderr
     assert json.loads(again.stdout)["changes"] == []
     assert json.loads(again.stdout)["applied"] == []
+
+
+@pytest.mark.parametrize("explicit_type", [True, False])
+def test_apply_refuses_auth_field_rename_to_reserved_name(binary, tmp_path, database, explicit_type):
+    url, query = database
+    members = {"name": "members", "type": "auth", "fields": [field("contact")], "options": {}}
+    initial = apply(binary, tmp_path, url, [members])
+    assert initial.returncode == 0, initial.stderr
+    query("""
+        INSERT INTO members(id, created, updated, contact, email, username, "passwordHash", "tokenKey")
+        VALUES ('member', '', '', 'keep me', 'member@example.test', '', 'hash', 'key')
+    """)
+    if not explicit_type:
+        del members["type"]
+    members["fields"][0]["name"] = "email"
+    for flags in [("--dry-run",), ("--allow-destructive",)]:
+        result = apply(binary, tmp_path, url, [members], *flags)
+        assert result.returncode != 0
+        assert "validation_reserved_name" in result.stderr
+        assert query("SELECT contact FROM members WHERE id='member'") == "keep me"
+        fields = json.loads(query("""SELECT "schema" FROM _collections WHERE name='members'"""))
+        assert [(f["name"], f["id"]) for f in fields] == [("contact", "local_contact")]

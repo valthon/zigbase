@@ -717,6 +717,20 @@ fn updateKeepsType(env: *TestEnv) !void {
     )).status);
     try api.exec("INSERT INTO people (id,created,updated,email,username,\"passwordHash\",\"tokenKey\",bio) VALUES ('p1','','','p@x.io','','hash','key','hi');");
 
+    // A user field renamed to an engine column must survive the rejected PATCH.
+    for ([_][]const u8{
+        \\{"name":"people","fields":[{"id":"bio_fid","name":"email","type":"text"}],"options":{}}
+        ,
+        \\{"name":"people","type":"auth","fields":[{"id":"bio_fid","name":"email","type":"text"}],"options":{}}
+    }) |body| {
+        const res = try api.call(update, "people", body);
+        try std.testing.expectEqual(@as(u16, 400), res.status);
+        try std.testing.expect(std.mem.indexOf(u8, res.body, "\"email\":{\"code\":\"validation_reserved_name\"") != null);
+        try api.expectCredentials();
+        const stored = try api.call(get, "people", "");
+        try std.testing.expect(std.mem.indexOf(u8, stored.body, "\"id\":\"bio_fid\"") != null);
+    }
+
     // No type: still an auth collection, whether or not the body repeats the engine's fields.
     for ([_][]const u8{
         \\{"name":"people","fields":[{"id":"bio_fid","name":"bio","type":"text"},{"id":"one_fid","name":"one","type":"text"}],"options":{}}

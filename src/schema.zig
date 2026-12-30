@@ -934,6 +934,16 @@ pub fn isInjectedField(collection_type: CollectionType, name: []const u8) bool {
     return collection_type == .auth and isSystemFieldName(name);
 }
 
+// Older clients omit ids. With an id, only the engine's own name/id pair
+// is an echo. Keep mismatches for reserved-name validation so a rename
+// cannot silently remove the source column.
+fn isAuthFieldEcho(field: Field) bool {
+    if (field.id.len == 0) return isSystemFieldName(field.name);
+    const system = authSystemFields();
+    const i = fieldIndexById(system, field.id) orelse return false;
+    return std.ascii.eqlIgnoreCase(system[i].name, field.name);
+}
+
 /// The implicit system fields of an auth collection (beyond id/created/updated).
 /// passwordHash/tokenKey are hidden (never serialized). Stable ids (leading '_').
 pub fn authSystemFields() []const Field {
@@ -1645,12 +1655,12 @@ pub fn parseCollectionInput(alloc: std.mem.Allocator, s: []const u8, stored: ?Co
         for (raw_fields[scanned..]) |rf| freeFieldOwned(alloc, rf);
     }
     for (raw_fields) |f| {
-        if (ctype == .auth and isSystemFieldName(f.name)) {
+        if (ctype == .auth and isAuthFieldEcho(f)) {
             // ECHO PATH, auth collections only. A client that GETs an auth collection is
             // handed the engine-injected system fields (`injectAuthFields`) and must be able
             // to PUT the document straight back; refusing it for repeating what the engine
             // just sent would break every read-modify-write client, the admin UI included.
-            // So for `.auth` these names are dropped — and freed, since without this their
+            // So for `.auth` these echoes are dropped — and freed, since without this their
             // id/name/options dupes would leak (previously masked by the request arena).
             //
             // For every OTHER collection type the name is KEPT, so `validate` can refuse it
@@ -2434,7 +2444,7 @@ test "parseCollectionInput still drops an AUTH collection's own system fields" {
         \\  {"id":"_tokkey","name":"tokenKey","type":"text","hidden":true},
         \\  {"id":"_tokepoch","name":"token_epoch","type":"number"},
         \\  {"id":"","name":"id","type":"text"},
-        \\  {"id":"","name":"created","type":"text"},
+        \\  {"name":"created","type":"text"},
         \\  {"id":"","name":"updated","type":"text"},
         \\  {"id":"","name":"bio","type":"text"}],"options":{}}
     , null);
