@@ -165,7 +165,9 @@ zigbase migrate-db \
 
 It provisions the equivalent schema on the target (including collections created at runtime, not
 just comptime ones), then **bulk-loads every row atomically** — the whole load runs in one
-transaction, so a mid-migration failure rolls the target back to a clean, empty-of-data state
+transaction. Auth collections keep their records and password hashes, and newly
+provisioned auth tables enforce the source identity indexes and unique field constraints.
+A mid-migration failure rolls the target back to a clean, empty-of-data state
 rather than leaving it half-populated. `.encrypted` field envelopes are copied byte-for-byte with
 no key needed — encrypted cells are backend-neutral `vN:<base64>` TEXT envelopes, and `migrate-db`
 never decrypts or re-encrypts them, so the same `ZIGBASE_FIELD_KEY` that read the SQLite data

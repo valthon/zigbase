@@ -4293,8 +4293,8 @@ and applies the **minimal safe change set** (running it twice is a clean no-op):
   (`null`) in the literal means "unspecified: leave whatever is live alone"; to lock a
   rule explicitly, spell it `""` (blank and unset are the same rule at evaluation time
   — superusers only — so switching between them is not treated as a change).
-- A **non-additive** change — a field rename, drop, type/storage-class change,
-  select narrowing, or any other existing field option or flag change —
+- A **non-additive** change — another collection `.type`, a field rename, drop,
+  type/storage-class change, select narrowing, or any other existing field option or flag change —
   is **detected, logged, and SKIPPED** (never applied, so no data loss). Relation
   targets must reference a known collection (a comptime collection or a pre-existing
   live one such as `_superusers`); an unknown target is a startup error.
@@ -4903,12 +4903,13 @@ What it does:
 1. **Provisions the equivalent schema** on the target via the same code paths the server
    uses — it runs the system migrations, then creates each collection's record table
    (with indexes and relation foreign keys) from the source's `_collections` metadata.
-   This includes collections you created at runtime via the admin UI, not just comptime
-   ones.
+   This includes auth collections created at runtime, with their identity indexes
+   and unique field constraints.
 2. **Bulk-loads every row atomically.** The entire data load runs in **one transaction**,
    so a mid-migration failure rolls the target back to a clean state (schema present, zero
    migrated rows) rather than leaving it half-populated. It **preserves record ids,
-   timestamps, and `_collections` metadata** (collection ids survive verbatim). The target's
+   timestamps, password hashes, and `_collections` metadata** (collection ids survive
+   verbatim). Users can still sign in with their existing passwords. The target's
    freshly-applied `_migrations` ledger is **not** overwritten, and server-generated columns
    (the Postgres `_migrations` identity PK and `_events._seq`) are regenerated.
 3. **Carries encrypted-field envelopes verbatim.** Encrypted cells are backend-neutral

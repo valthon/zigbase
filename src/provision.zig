@@ -1002,7 +1002,7 @@ pub fn ensureCollection(
     // COLLATE NOCASE, Postgres via a `lower()` functional index (see ddl.createIndexSql). No
     // startup weakening warning is needed any longer.
 
-    const existing = try collections.get(alloc, w, spec.name);
+    const existing = try collections.getByName(alloc, w, spec.name);
     if (existing == null) {
         // `create` provisions the search index in its own transaction (#507).
         _ = collections.create(alloc, io, w, spec) catch |err| switch (err) {
@@ -1014,6 +1014,10 @@ pub fn ensureCollection(
         return;
     }
     const live = existing.?;
+    if (spec.type != live.type) std.log.warn(
+        "provision: collection '{s}' type changed ({s} -> {s}); SKIPPED — a collection keeps the type it was created with",
+        .{ spec.name, @tagName(live.type), @tagName(spec.type) },
+    );
     // Diff user fields. `live.fields` from get() includes injected auth system
     // fields for auth collections; compare only against non-system field names.
     // (additions/merged below skip .deinit(): this fn runs under applySpecs'
@@ -1031,7 +1035,11 @@ pub fn ensureCollection(
         } else null;
         const lf = if (field_index) |i| merged.items[i] else null;
         if (lf == null) {
-            try additions.append(alloc, sf);
+            var addition = sf;
+            // Provisioning adds by name. A declared id already in use on a
+            // different column cannot turn this addition into a rename.
+            if (schema.fieldIndexById(live.fields, addition.id) != null) addition.id = "";
+            try additions.append(alloc, addition);
             changed = true;
             continue;
         }
@@ -2490,6 +2498,80 @@ test "applySpecs widens persisted selects after reopening without rebuilding or 
     defer st.finalize();
     try std.testing.expect(try st.step());
     try std.testing.expectEqual(@as(i64, 2), st.columnInt(0));
+}
+
+test "additive provisioning keeps a stored field when an addition declares its id" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var d = try db.Db.openMemory();
+    defer d.close();
+    try migrations.run(&d);
+
+    const specs = comptime buildCollections(.{ .notes = .{ .fields = .{
+        .{ .name = "title", .type = .text },
+        .{ .name = "body", .type = .text },
+    } } });
+    const body_id = specs[0].fields[1].id;
+    var title = specs[0].fields[0];
+    title.id = body_id;
+    const original = try collections.create(a, io, &d, .{ .id = "", .name = "notes", .fields = &.{title} });
+    defer original.deinit(a);
+    try d.exec("INSERT INTO notes(id, title) VALUES ('r1', 'stored text');");
+
+    try applySpecs(a, io, &d, specs);
+    try applySpecs(a, io, &d, specs);
+    const live = (try collections.get(a, &d, original.id)).?;
+    defer live.deinit(a);
+    try std.testing.expectEqualStrings(body_id, schema.fieldByName(live, "title").?.id);
+    try std.testing.expect(!std.mem.eql(u8, body_id, schema.fieldByName(live, "body").?.id));
+    var row = try d.prepare("SELECT title FROM notes WHERE id='r1' AND body IS NULL;");
+    defer row.finalize();
+    try std.testing.expect(try row.step());
+    try std.testing.expectEqualStrings("stored text", row.columnText(0));
+}
+
+test "provisioning repairs repeated stored field ids during an additive update" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var d = try db.Db.openMemory();
+    defer d.close();
+    try migrations.run(&d);
+
+    const specs = comptime buildCollections(.{ .notes = .{ .fields = .{
+        .{ .name = "title", .type = .text },
+        .{ .name = "body", .type = .text },
+        .{ .name = "extra", .type = .text },
+    } } });
+    var initial = specs[0];
+    initial.fields = initial.fields[0..2];
+    const created = try collections.create(a, io, &d, initial);
+    defer created.deinit(a);
+    try d.exec(
+        \\UPDATE _collections SET "schema" = '[{"id":"shared","name":"title","type":"text"},{"id":"shared","name":"body","type":"text"}]' WHERE name='notes';
+    );
+    try d.exec("INSERT INTO notes(id, title, body) VALUES ('r1', 'stored title', 'stored body');");
+
+    const generation = try schema_gen.read(&d);
+    try applySpecs(a, io, &d, &.{initial});
+    try std.testing.expectEqual(generation, try schema_gen.read(&d));
+    const before = (try collections.get(a, &d, created.id)).?;
+    defer before.deinit(a);
+    try std.testing.expectEqualStrings("shared", schema.fieldByName(before, "body").?.id);
+
+    try applySpecs(a, io, &d, specs);
+    try applySpecs(a, io, &d, specs);
+    try std.testing.expectEqual(generation + 1, try schema_gen.read(&d));
+    const live = (try collections.get(a, &d, created.id)).?;
+    defer live.deinit(a);
+    for (live.fields, 0..) |field, i| {
+        try std.testing.expect(field.id.len != 0);
+        try std.testing.expect(schema.fieldIndexById(live.fields[0..i], field.id) == null);
+    }
+    var row = try d.prepare("SELECT title, body FROM notes WHERE id='r1' AND extra IS NULL;");
+    defer row.finalize();
+    try std.testing.expect(try row.step());
+    try std.testing.expectEqualStrings("stored title", row.columnText(0));
+    try std.testing.expectEqualStrings("stored body", row.columnText(1));
 }
 
 test "applySpecs keeps a stored reserved-named field on a base collection while widening" {

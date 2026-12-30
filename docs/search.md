@@ -21,9 +21,9 @@ Mark one or more `text`/`editor` fields `.searchable` in the schema:
 ZigBase provisions the index automatically — no migration needed — at startup for comptime
 collections, and in the same transaction as the schema change when a collection is created,
 updated or deleted through the collections API or the admin UI. Making a field searchable
-backfills the index from the existing rows; adding, removing or renaming a searchable field
-rebuilds it. Replacing a searchable field with a new field ID also rebuilds the index, even
-when its name stays the same; the replacement discards that field's old values. Turning
+backfills the index from the existing rows. Adding, removing or renaming a searchable field
+rebuilds it. To discard a searchable field's values, remove the field in one update and
+add it again in the next. Turning
 search off or deleting the collection drops the index. If the index cannot be
 built (for example a conflicting object named `<col>_fts`), the whole schema change fails
 and nothing is applied. On **SQLite** (the

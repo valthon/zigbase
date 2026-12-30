@@ -3669,7 +3669,7 @@ fn schemaCheckRulesImpl(allocator: std.mem.Allocator, io: std.Io, environ: *cons
                 std.log.err("schema check-rules: cannot read '{s}': {s}", .{ file, @errorName(e) });
                 return e;
             };
-            const doc = schema_doc.parse(arena, bytes) catch |e| {
+            const doc = schema_doc.parse(arena, bytes, &.{}) catch |e| {
                 std.log.err("schema check-rules: '{s}' is not a valid schema document: {s}", .{ file, @errorName(e) });
                 return e;
             };
@@ -3706,7 +3706,7 @@ fn schemaCheckRulesImpl(allocator: std.mem.Allocator, io: std.Io, environ: *cons
 ///
 /// Two whole-document gates run before any write derived from the document happens, and each
 /// refuses the WHOLE apply: every access rule is syntax-checked (`rules_lint.checkDocument`),
-/// and every collection is run through the engine's own `schema.validate`. Both sit above the
+/// and every collection is run through the engine's schema validators. Both sit above the
 /// `--dry-run` branch, so a rehearsal refuses exactly what a run refuses. The gates, and why
 /// the rule one is syntax-only, are documented at the gates themselves below.
 ///
@@ -3756,7 +3756,28 @@ fn schemaApplyImpl(
         std.log.err("schema apply: cannot read '{s}': {s}", .{ file, @errorName(e) });
         return e;
     };
-    const doc = schema_doc.parse(a, bytes) catch |e| {
+
+    const w = holder.pool.acquireWriter();
+    defer holder.pool.releaseWriter();
+
+    // Keep the document's collection types, the prospective-schema check and DDL on one
+    // serialized metadata snapshot.
+    // Collection writes join this transaction via SAVEPOINT, making every create,
+    // rebuild, prune and generation bump all-or-nothing. SQLite ignores foreign_keys
+    // inside BEGIN, so disable it first for rebuilds and restore it on both return
+    // paths, after rollback/commit. Dry runs briefly take this writer/schema lock too;
+    // destructive dry-run exit(2) relies on process teardown to release the connection.
+    const outer_sqlite = db.dbDialect(w).kind == .sqlite;
+    if (outer_sqlite) try w.exec("PRAGMA foreign_keys=OFF;");
+    defer if (outer_sqlite) w.exec("PRAGMA foreign_keys=ON;") catch {};
+    try w.beginImmediate();
+    defer if (w.inTransaction()) w.rollback() catch {};
+    try @import("schema_gen.zig").lock(w);
+    const all_live = try collections_mod.list(a, w);
+    var live: std.ArrayList(schema.Collection) = .empty;
+    for (all_live) |c| if (!c.system) try live.append(a, c);
+
+    const doc = schema_doc.parse(a, bytes, all_live) catch |e| {
         std.log.err("schema apply: '{s}' is not a valid schema document: {s}", .{ file, @errorName(e) });
         return e;
     };
@@ -3768,7 +3789,7 @@ fn schemaApplyImpl(
     // unparseable rule is refused WHOLE: nothing is written, not even the collections whose
     // rules are fine.
     //
-    // This first gate needs no database. Reference validation follows below, using the
+    // This first gate reads the document alone. Reference validation follows below, using the
     // complete proposed schema rather than the not-yet-updated live tables. Invalid rules
     // exit 1; public-rule warnings remain the explicit lint command's job, and exit 2
     // remains reserved for destructive dry-run plans.
@@ -3804,8 +3825,8 @@ fn schemaApplyImpl(
     }
 
     // ---- Document validation gate -----------------------------------------------------
-    // Runs the engine's OWN `schema.validate` — the one `collections.create`/`update` run —
-    // over every collection in the document, BEFORE the `--dry-run` branch below.
+    // Run the same schema validators as collections.create/update before the dry-run branch.
+    // The diff below checks update identities against the stored definition.
     //
     // The placement is the point (#383). Validation used to happen only where the writes
     // happen, so `--dry-run` computed a diff over a document it had never validated and
@@ -3816,19 +3837,39 @@ fn schemaApplyImpl(
     // two agree BY CONSTRUCTION rather than by maintenance.
     //
     // Whole-document, like the rule gate above: a document with one bad field is refused
-    // entire, and stderr names every problem at once so fixing it takes one pass. Validation
-    // is a property of the document alone, so nothing here needs the live schema — the
-    // failures that DO need it (a relation whose target exists nowhere, a name already
+    // entire, and stderr names every problem at once so fixing it takes one pass. The failures
+    // that need the live schema (a relation whose target exists nowhere, a name already
     // taken) still surface from the write, which is now rolled back whole.
     {
         var verrs: std.ArrayList(schema.ValidationError) = .empty;
         defer verrs.deinit(allocator);
         var bad: usize = 0;
-        for (doc) |c| {
+        for (doc, 0..) |c, i| {
+            if (schema_diff.indexByName(doc[0..i], c.name) != null) {
+                bad += 1;
+                std.log.err("schema apply: collection '{s}' appears more than once in the document", .{c.name});
+            }
+            var updating = false;
+            for (all_live) |stored| {
+                const same_name = std.mem.eql(u8, stored.name, c.name);
+                updating = updating or same_name;
+                if (same_name and stored.system) {
+                    bad += 1;
+                    std.log.err("schema apply: collection '{s}' is managed by the engine", .{c.name});
+                } else if (!same_name and std.mem.eql(u8, stored.id, c.name)) {
+                    bad += 1;
+                    std.log.err("schema apply: collection name '{s}' is already the ID of collection '{s}'", .{ c.name, stored.name });
+                }
+            }
             verrs.clearRetainingCapacity();
             // Messages/codes are static literals or borrowed from `c`; only the list backing
             // is owned, and it is reused across collections and freed by the `defer`.
-            try schema.validate(allocator, c, &verrs);
+            if (updating) {
+                try schema.validateCollectionName(allocator, c.name, &verrs);
+                try schema.validateFieldsAndOptions(allocator, c, &verrs);
+            } else {
+                try schema.validate(allocator, c, &verrs);
+            }
             for (verrs.items) |ve| {
                 bad += 1;
                 // Same rendering as `reportCollectionError`, so a validation failure reads
@@ -3847,25 +3888,6 @@ fn schemaApplyImpl(
             return error.Validation;
         }
     }
-
-    const w = holder.pool.acquireWriter();
-    defer holder.pool.releaseWriter();
-
-    // Keep the prospective-schema check and DDL on one serialized metadata snapshot.
-    // Collection writes join this transaction via SAVEPOINT, making every create,
-    // rebuild, prune and generation bump all-or-nothing. SQLite ignores foreign_keys
-    // inside BEGIN, so disable it first for rebuilds and restore it on both return
-    // paths, after rollback/commit. Dry runs briefly take this writer/schema lock too;
-    // destructive dry-run exit(2) relies on process teardown to release the connection.
-    const outer_sqlite = db.dbDialect(w).kind == .sqlite;
-    if (outer_sqlite) try w.exec("PRAGMA foreign_keys=OFF;");
-    defer if (outer_sqlite) w.exec("PRAGMA foreign_keys=ON;") catch {};
-    try w.beginImmediate();
-    defer if (w.inTransaction()) w.rollback() catch {};
-    try @import("schema_gen.zig").lock(w);
-    const all_live = try collections_mod.list(a, w);
-    var live: std.ArrayList(schema.Collection) = .empty;
-    for (all_live) |c| if (!c.system) try live.append(a, c);
 
     // Resolve against the complete proposed graph, not today's tables. This also runs for
     // --dry-run: newly added fields and forward/cyclic relations exist in this metadata
@@ -3909,9 +3931,10 @@ fn schemaApplyImpl(
     errdefer emitApplyJson(allocator, io, plan, doc, sa_args, &.{}) catch {};
 
     // Pass 1 — creates and updates, in dependency order, with cycle back-edges omitted.
+    var backfill: std.ArrayList(usize) = .empty;
     for (plan.order) |idx| {
         const want = doc[idx];
-        const existing = try collections_mod.get(a, w, want.name);
+        const existing = try collections_mod.getByName(a, w, want.name);
 
         // A collection the diff found nothing to do for is already converged: skip the
         // write entirely. `collections_mod.update` -> `ddl.rebuildPlan` always does a full
@@ -3929,8 +3952,10 @@ fn schemaApplyImpl(
             if (f.options == .relation and plan.isDeferred(want.name, f.name))
                 try deferred_here.append(a, f.name);
         }
-        if (deferred_here.items.len > 0 and existing == null)
+        if (deferred_here.items.len > 0 and existing == null) {
             def = try schema_diff.withoutFields(a, want, deferred_here.items);
+            try backfill.append(a, idx);
+        }
 
         // (The encrypted-field/`ZIGBASE_FIELD_KEY` check used to live here. It moved into the
         // document validation gate above so `--dry-run` sees it too — see #383.)
@@ -3940,50 +3965,29 @@ fn schemaApplyImpl(
         collections_api.mergeOAuthConfig(holder.app.io, a, holder.app.jwt_secret, &def, existing) catch |e| return reportOAuthError(def.name, e);
 
         if (existing) |_| {
-            _ = collections_mod.update(a, holder.app.io, w, want.name, def) catch |e| return reportCollectionError(want.name, e);
+            _ = collections_mod.updateByName(a, holder.app.io, w, want.name, def) catch |e|
+                return reportCollectionError(want.name, e, collections_mod.last_rebuild_error);
         } else {
-            _ = collections_mod.create(a, holder.app.io, w, def) catch |e| return reportCollectionError(want.name, e);
+            _ = collections_mod.create(a, holder.app.io, w, def) catch |e| return reportCollectionError(want.name, e, "");
         }
         try applied.append(a, want.name);
     }
 
-    // Pass 2 — add the relation fields held back to break a cycle. Every target now exists.
-    //
-    // Gated per collection on whether the LIVE row is still missing a deferred field:
-    // `plan.deferred` is structural (derived from the document's relation graph, not the
-    // diff), so a converged cyclic pair still has a non-empty `plan.deferred` on every
-    // re-apply. Without this gate, `update` (-> `ddl.rebuildPlan`, a full table rebuild +
-    // `_collections.updated` bump) would fire for the back-edge collection on every re-run
-    // even when nothing changed. A field that already exists live and differs structurally
-    // from the document was already caught by `schema_diff.compute` (it diffs every field
-    // by name/id regardless of deferred status) and already rewritten by Pass 1's
-    // unconditional-on-`existing`-def update (Pass 1 only omits deferred fields when
-    // CREATING, i.e. `existing == null`) — so this pass's only job is filling in a field
-    // that plan.order intentionally left out when the collection didn't exist yet.
-    if (plan.deferred.len > 0) {
-        for (plan.order) |idx| {
-            const want = doc[idx];
-            const existing = try collections_mod.get(a, w, want.name);
-
-            var needs_backfill = false;
-            for (want.fields) |f| {
-                if (f.options != .relation or !plan.isDeferred(want.name, f.name)) continue;
-                const live_has_field = if (existing) |e| fieldPresent(e.fields, f.name) else false;
-                if (!live_has_field) needs_backfill = true;
-            }
-            if (!needs_backfill) continue;
-
-            var def = want;
-            collections_api.mergeOAuthConfig(holder.app.io, a, holder.app.jwt_secret, &def, existing) catch |e| return reportOAuthError(def.name, e);
-            _ = collections_mod.update(a, holder.app.io, w, want.name, def) catch |e| return reportCollectionError(want.name, e);
-        }
+    // Pass 2 — fill in only the fields omitted in this run. An existing collection
+    // has already received its complete definition in pass 1 if the plan changed it.
+    for (backfill.items) |idx| {
+        var def = doc[idx];
+        const existing = try collections_mod.getByName(a, w, def.name);
+        collections_api.mergeOAuthConfig(holder.app.io, a, holder.app.jwt_secret, &def, existing) catch |e| return reportOAuthError(def.name, e);
+        _ = collections_mod.updateByName(a, holder.app.io, w, def.name, def) catch |e|
+            return reportCollectionError(def.name, e, collections_mod.last_rebuild_error);
     }
 
     // Pass 3 — prune, last, so a dropped collection can never be a live relation target of
     // something still being created (`collections_mod.delete` refuses that anyway, with Conflict).
     for (plan.changes) |c| {
         if (c.kind != .drop_collection) continue;
-        collections_mod.delete(a, w, c.collection) catch |e| return reportCollectionError(c.collection, e);
+        collections_mod.deleteByName(a, w, c.collection) catch |e| return reportCollectionError(c.collection, e, "");
         try applied.append(a, c.collection);
     }
 
@@ -4015,15 +4019,6 @@ fn hasPendingChange(plan: schema_diff.Plan, name: []const u8) bool {
     return false;
 }
 
-/// True when `fields` already has a field named `name` — existence only, by name. Pass 2
-/// uses this to decide whether a deferred back-edge field still needs to be created; any
-/// STRUCTURAL difference in an already-present field is `schema_diff.compute`'s and Pass
-/// 1's job, not this pass's.
-fn fieldPresent(fields: []const schema.Field, name: []const u8) bool {
-    for (fields) |f| if (std.mem.eql(u8, f.name, name)) return true;
-    return false;
-}
-
 /// Present a `collections_mod.create/update/delete` failure, surfacing the engine's own
 /// field-level validation details (the same `last_errors` the REST layer renders) instead
 /// of a bare error name. `last_errors` is allocated on the SAME arena the caller passed as
@@ -4031,7 +4026,7 @@ fn fieldPresent(fields: []const schema.Field, name: []const u8) bool {
 /// request-scoped arena, never the raw GPA) — it is reclaimed wholesale when that arena is
 /// torn down, so this only resets the threadlocal, it never frees the slice itself (freeing
 /// arena memory through a different allocator would be a mismatched-free bug).
-fn reportCollectionError(name: []const u8, e: anyerror) anyerror {
+fn reportCollectionError(name: []const u8, e: anyerror, rebuild_detail: []const u8) anyerror {
     if (e == error.Validation) {
         if (collections_mod.last_errors) |errs| {
             defer collections_mod.last_errors = null;
@@ -4040,7 +4035,10 @@ fn reportCollectionError(name: []const u8, e: anyerror) anyerror {
             return e;
         }
     }
-    std.log.err("schema apply: collection '{s}' failed: {s}", .{ name, @errorName(e) });
+    if (e == error.Constraint and rebuild_detail.len > 0)
+        std.log.err("schema apply: {s}", .{rebuild_detail})
+    else
+        std.log.err("schema apply: collection '{s}' failed: {s}", .{ name, @errorName(e) });
     return e;
 }
 

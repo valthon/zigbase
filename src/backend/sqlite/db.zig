@@ -131,6 +131,12 @@ pub const Db = struct {
         return std.mem.span(c.sqlite3_errmsg(self.handle));
     }
 
+    /// Inspect a failed statement before issuing any more SQLite calls on this handle.
+    pub fn uniqueConstraintError(self: *Db) ?[]const u8 {
+        if (c.sqlite3_extended_errcode(self.handle) != c.SQLITE_CONSTRAINT_UNIQUE) return null;
+        return self.errMsg();
+    }
+
     /// Execute one or more SQL statements with no bound parameters.
     pub fn exec(self: *Db, sql: [:0]const u8) DbError!void {
         if (self.quarantined) return error.WriterUnavailable;

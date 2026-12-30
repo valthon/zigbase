@@ -934,6 +934,16 @@ pub fn isInjectedField(collection_type: CollectionType, name: []const u8) bool {
     return collection_type == .auth and isSystemFieldName(name);
 }
 
+// Older clients omit ids. With an id, only the engine's own name/id pair
+// is an echo. Keep mismatches for reserved-name validation so a rename
+// cannot silently remove the source column.
+fn isAuthFieldEcho(field: Field) bool {
+    if (field.id.len == 0) return isSystemFieldName(field.name);
+    const system = authSystemFields();
+    const i = fieldIndexById(system, field.id) orelse return false;
+    return std.ascii.eqlIgnoreCase(system[i].name, field.name);
+}
+
 /// The implicit system fields of an auth collection (beyond id/created/updated).
 /// passwordHash/tokenKey are hidden (never serialized). Stable ids (leading '_').
 pub fn authSystemFields() []const Field {
@@ -1011,6 +1021,64 @@ pub const Index = struct {
 
 pub const ValidationError = struct { field: []const u8, code: []const u8, message: []const u8 };
 
+pub fn fieldIndexById(fields: []const Field, id: []const u8) ?usize {
+    if (id.len == 0) return null;
+    for (fields, 0..) |field, i| {
+        if (std.mem.eql(u8, field.id, id)) return i;
+    }
+    return null;
+}
+
+fn fieldIndexByName(fields: []const Field, name: []const u8) ?usize {
+    for (fields, 0..) |field, i| {
+        if (std.ascii.eqlIgnoreCase(field.name, name)) return i;
+    }
+    return null;
+}
+
+fn fieldIdentityError(name: []const u8, message: []const u8) ValidationError {
+    return .{ .field = name, .code = codes.s(.validation_value), .message = message };
+}
+
+fn isAuthFieldId(collection_type: CollectionType, id: []const u8) bool {
+    return collection_type == .auth and fieldIndexById(authSystemFields(), id) != null;
+}
+
+/// Legacy user fields with these ids can only be identified by name.
+pub fn storedFieldNeedsId(stored: Collection, index: usize) bool {
+    const field = stored.fields[index];
+    if (isInjectedField(stored.type, field.name)) return false;
+    return field.id.len == 0 or isAuthFieldId(stored.type, field.id) or
+        fieldIndexById(stored.fields[0..index], field.id) != null or
+        fieldIndexById(stored.fields[index + 1 ..], field.id) != null;
+}
+
+/// Pair validated update fields with stored fields. Each result is a stored index
+/// or null for a new column. The diff and the DDL write use this same mapping.
+pub fn matchUpdateFields(stored: Collection, incoming: []const Field, matches: []?usize) ?ValidationError {
+    for (incoming, 0..) |field, i| {
+        const by_name = fieldIndexByName(stored.fields, field.name);
+        const by_id = blk: {
+            // Auth ids may be echoed by a legacy client updating an existing user
+            // field. They never point to a user column or name a new field.
+            if (isAuthFieldId(stored.type, field.id)) {
+                if (by_name == null) return fieldIdentityError(field.name, "Field id is reserved for an auth system field.");
+                break :blk null;
+            }
+            const index = fieldIndexById(stored.fields, field.id) orelse break :blk null;
+            break :blk if (storedFieldNeedsId(stored, index)) null else index;
+        };
+        if (by_id != null and by_name != null and by_id != by_name)
+            return fieldIdentityError(field.name, "The name and id match different stored fields. Free the name in a separate update.");
+        matches[i] = by_id orelse by_name;
+        if (matches[i]) |index| {
+            if (std.mem.indexOfScalar(?usize, matches[0..i], index) != null)
+                return fieldIdentityError(field.name, "More than one incoming field matches the same stored field.");
+        }
+    }
+    return null;
+}
+
 pub fn isValidIdentifier(s: []const u8) bool {
     if (s.len == 0) return false;
     if (!std.ascii.isAlphabetic(s[0])) return false;
@@ -1054,6 +1122,10 @@ pub fn hasSearchableField(c: Collection) bool {
 pub fn validate(alloc: std.mem.Allocator, c: Collection, errors: *std.ArrayList(ValidationError)) std.mem.Allocator.Error!void {
     try validateCollectionName(alloc, c.name, errors);
     try validateFieldsAndOptions(alloc, c, errors);
+    for (c.fields) |f| {
+        if (isAuthFieldId(c.type, f.id))
+            try errors.append(alloc, fieldIdentityError(f.name, "Field id is reserved for an auth system field."));
+    }
 }
 
 /// Check a canonical stored name independently of an update's ignored rename.
@@ -1098,6 +1170,8 @@ pub fn validateFieldsAndOptions(alloc: std.mem.Allocator, c: Collection, errors:
             if (std.ascii.eqlIgnoreCase(f.name, g.name))
                 try errors.append(alloc, .{ .field = f.name, .code = codes.s(.validation_duplicate_name), .message = "Duplicate field name." });
         }
+        if (fieldIndexById(c.fields[0..i], f.id) != null)
+            try errors.append(alloc, fieldIdentityError(f.name, "Duplicate field id."));
         // At-rest encryption constraints (Theme B1). The comptime `.collections` path
         // enforces these with @compileError; the runtime collections API (superuser
         // create/update) reaches here, so mirror them — otherwise `.encrypted` on a
@@ -1445,7 +1519,7 @@ fn optionsFromValue(alloc: std.mem.Allocator, t: FieldType, opts: Value) !FieldO
 
 fn fieldFromValue(alloc: std.mem.Allocator, v: Value) !Field {
     if (v != .object) return error.InvalidSchema;
-    const id = (try getStr(alloc, v, "id")) orelse return error.InvalidSchema;
+    const id = (try getStr(alloc, v, "id")) orelse "";
     const name = (try getStr(alloc, v, "name")) orelse return error.InvalidSchema;
     const type_v = objGet(v, "type") orelse return error.InvalidSchema;
     if (type_v != .string) return error.InvalidSchema;
@@ -1518,8 +1592,20 @@ fn dupOptStr(alloc: std.mem.Allocator, v: ?[]const u8) !?[]const u8 {
     return if (v) |s| try alloc.dupe(u8, s) else null;
 }
 
+/// What a caller is told when a definition names another type than the stored collection's.
+pub const type_change = ValidationError{
+    .field = "type",
+    .code = codes.s(.validation_value),
+    .message = "A collection's type cannot be changed; omit it or send the current type.",
+};
+
 /// Parse a request body into a Collection (id left empty; create/update assign it).
-pub fn parseCollectionInput(alloc: std.mem.Allocator, s: []const u8) !Collection {
+///
+/// `stored` is the type of the collection this definition updates, or null when it creates one.
+/// The type decides which fields the engine owns, so an update takes it from the stored
+/// collection: the body may omit it, and anything but the stored type is
+/// `error.CollectionTypeChange`. A new collection defaults to `base`.
+pub fn parseCollectionInput(alloc: std.mem.Allocator, s: []const u8, stored: ?CollectionType) !Collection {
     const parsed = try std.json.parseFromSlice(Value, alloc, s, .{});
     defer parsed.deinit(); // everything retained is duped into `alloc` before return
     const obj = parsed.value;
@@ -1544,7 +1630,11 @@ pub fn parseCollectionInput(alloc: std.mem.Allocator, s: []const u8) !Collection
     // `name` escapes into the returned Collection; any later fallible step in this function
     // (fieldsFromJson/indexesFromJson/the rule dupes/optionsFromJson) must not leak it on error.
     errdefer alloc.free(name);
-    const ctype = std.meta.stringToEnum(CollectionType, objGetStr(obj, "type") orelse "base") orelse .base;
+    const requested = std.meta.stringToEnum(CollectionType, objGetStr(obj, "type") orelse "");
+    if (stored != null and requested != stored) {
+        if (objGet(obj, "type")) |t| if (t != .null) return error.CollectionTypeChange;
+    }
+    const ctype = stored orelse requested orelse .base;
 
     const raw_fields = if (obj.object.get("fields")) |fv| blk: {
         const fs = try std.json.Stringify.valueAlloc(sa, fv, .{});
@@ -1565,12 +1655,12 @@ pub fn parseCollectionInput(alloc: std.mem.Allocator, s: []const u8) !Collection
         for (raw_fields[scanned..]) |rf| freeFieldOwned(alloc, rf);
     }
     for (raw_fields) |f| {
-        if (ctype == .auth and isSystemFieldName(f.name)) {
+        if (ctype == .auth and isAuthFieldEcho(f)) {
             // ECHO PATH, auth collections only. A client that GETs an auth collection is
             // handed the engine-injected system fields (`injectAuthFields`) and must be able
             // to PUT the document straight back; refusing it for repeating what the engine
             // just sent would break every read-modify-write client, the admin UI included.
-            // So for `.auth` these names are dropped — and freed, since without this their
+            // So for `.auth` these echoes are dropped — and freed, since without this their
             // id/name/options dupes would leak (previously masked by the request arena).
             //
             // For every OTHER collection type the name is KEPT, so `validate` can refuse it
@@ -1674,7 +1764,7 @@ test "parseCollectionInput then collectionToJson round-trips the essentials" {
         \\  {"id":"f2","name":"price","type":"number","options":{"mode":"fixed","scale":2}}
         \\]}
     ;
-    var col = try parseCollectionInput(a, input);
+    var col = try parseCollectionInput(a, input, null);
     try std.testing.expectEqualStrings("posts", col.name);
     try std.testing.expectEqual(CollectionType.base, col.type);
     try std.testing.expectEqual(@as(usize, 2), col.fields.len);
@@ -2326,7 +2416,7 @@ test "parseCollectionInput keeps a reserved-named field on a BASE collection so 
         \\  {"id":"","name":"email","type":"text"},
         \\  {"id":"","name":"created","type":"text"},
         \\  {"id":"","name":"nickname","type":"text"}],"options":{}}
-    );
+    , null);
     defer col.deinit(a);
     try std.testing.expectEqual(@as(usize, 3), col.fields.len);
 
@@ -2354,10 +2444,10 @@ test "parseCollectionInput still drops an AUTH collection's own system fields" {
         \\  {"id":"_tokkey","name":"tokenKey","type":"text","hidden":true},
         \\  {"id":"_tokepoch","name":"token_epoch","type":"number"},
         \\  {"id":"","name":"id","type":"text"},
-        \\  {"id":"","name":"created","type":"text"},
+        \\  {"name":"created","type":"text"},
         \\  {"id":"","name":"updated","type":"text"},
         \\  {"id":"","name":"bio","type":"text"}],"options":{}}
-    );
+    , null);
     defer col.deinit(a);
     try std.testing.expectEqual(@as(usize, 1), col.fields.len);
     try std.testing.expectEqualStrings("bio", col.fields[0].name);
@@ -2366,6 +2456,26 @@ test "parseCollectionInput still drops an AUTH collection's own system fields" {
     defer errs.deinit(a);
     try validate(a, col, &errs);
     try std.testing.expectEqual(@as(usize, 0), errs.items.len);
+}
+
+test "parseCollectionInput takes an update's type from the stored collection" {
+    const a = std.testing.allocator;
+    // Without a type, an update of an auth collection is an auth definition: the echoed system
+    // fields are dropped, not kept as fields of a base collection.
+    for ([_][]const u8{ "", "\"type\":null,", "\"type\":\"auth\"," }) |t| {
+        const body = try a.print("{{\"name\":\"users\",{s}\"fields\":[{{\"id\":\"_email\",\"name\":\"email\",\"type\":\"email\"}},{{\"id\":\"b\",\"name\":\"bio\",\"type\":\"text\"}}],\"options\":{{}}}}", .{t});
+        defer a.free(body);
+        const col = try parseCollectionInput(a, body, .auth);
+        defer col.deinit(a);
+        try std.testing.expectEqual(CollectionType.auth, col.type);
+        try std.testing.expectEqual(@as(usize, 1), col.fields.len);
+    }
+    for ([_][]const u8{ "\"base\"", "\"view\"", "\"nonsense\"", "7" }) |t| {
+        const body = try a.print("{{\"name\":\"users\",\"type\":{s},\"fields\":[]}}", .{t});
+        defer a.free(body);
+        try std.testing.expectError(error.CollectionTypeChange, parseCollectionInput(a, body, .auth));
+    }
+    try std.testing.expectError(error.CollectionTypeChange, parseCollectionInput(a, "{\"name\":\"posts\",\"type\":\"auth\"}", .base));
 }
 
 test "Collection.deinit frees an auth collection that was never auth-injected" {
@@ -2377,7 +2487,7 @@ test "Collection.deinit frees an auth collection that was never auth-injected" {
     // the auth collections it already parsed when a later collection in the document is
     // malformed. Discriminate on the actual injection, not on the type tag.
     const a = std.testing.allocator;
-    const col = try parseCollectionInput(a, "{\"name\":\"users\",\"type\":\"auth\",\"fields\":[{\"id\":\"\",\"name\":\"bio\",\"type\":\"text\"}],\"options\":{}}");
+    const col = try parseCollectionInput(a, "{\"name\":\"users\",\"type\":\"auth\",\"fields\":[{\"id\":\"\",\"name\":\"bio\",\"type\":\"text\"}],\"options\":{}}", null);
     col.deinit(a); // must not panic, and must free `bio`
 }
 
@@ -2428,12 +2538,12 @@ test "collection input rejects invalid password minima and preserves boundaries"
     for ([_][]const u8{ "-1", "256", "9.5", "null", "\"8\"" }) |value| {
         const input = try a.print("{{\"name\":\"members\",\"type\":\"auth\",\"fields\":[],\"options\":{{\"auth\":{{\"minPasswordLength\":{s}}}}}}}", .{value});
         defer a.free(input);
-        try std.testing.expectError(error.InvalidMinPasswordLength, parseCollectionInput(a, input));
+        try std.testing.expectError(error.InvalidMinPasswordLength, parseCollectionInput(a, input, null));
     }
     for ([_]u8{ 0, 255 }) |minimum| {
         const input = try a.print("{{\"name\":\"members\",\"type\":\"auth\",\"fields\":[],\"options\":{{\"auth\":{{\"minPasswordLength\":{d}}}}}}}", .{minimum});
         defer a.free(input);
-        const col = try parseCollectionInput(a, input);
+        const col = try parseCollectionInput(a, input, null);
         defer col.deinit(a);
         try std.testing.expectEqual(minimum, col.options.auth.minPasswordLength);
     }

@@ -85,21 +85,9 @@ pub fn indexByName(cols: []const schema.Collection, name: []const u8) ?usize {
     return null;
 }
 
-/// Fields match by stable id when both sides carry one (that is what `ddl.rebuildPlan`
-/// matches on), else by name — so a hand-written document with `"id": ""` still lines up
-/// with the live column instead of reading as drop+add.
-fn matchField(fields: []const schema.Field, want: schema.Field) ?schema.Field {
-    if (want.id.len > 0) {
-        for (fields) |f| if (f.id.len > 0 and std.mem.eql(u8, f.id, want.id)) return f;
-    }
-    for (fields) |f| if (std.mem.eql(u8, f.name, want.name)) return f;
-    return null;
-}
-
 /// Structural equality by serialization, identity-independent: compare each field through
 /// the SAME serializer the engine persists with, but strip id and name first so a hand-written
-/// doc with `"id": ""` matches a live field with a real stable id. This avoids phantom
-/// modify_field when matchField pairs by name and both sides have identical structure.
+/// doc with `"id": ""` matches a live field with a real stable id.
 /// A hand-written 12-arm comparator would silently miss every option added later; this cannot.
 fn fieldEql(sa: std.mem.Allocator, x: schema.Field, y: schema.Field) !bool {
     var x_norm = x;
@@ -209,11 +197,17 @@ pub fn compute(
             continue;
         };
 
-        for (want.fields) |wf| {
-            const hf = matchField(have.fields, wf) orelse {
+        const matches = try sa.alloc(?usize, want.fields.len);
+        if (schema.matchUpdateFields(have, want.fields, matches)) |problem| {
+            std.log.err("schema apply: collection '{s}' field '{s}': {s} ({s})", .{ want.name, problem.field, problem.message, problem.code });
+            return error.Validation;
+        }
+        for (want.fields, matches) |wf, matched| {
+            const old_index = matched orelse {
                 try changes.append(sa, .{ .kind = .add_field, .collection = want.name, .field = wf.name });
                 continue;
             };
+            const hf = have.fields[old_index];
             if (hf.fieldType() != wf.fieldType() or hf.storageClass() != wf.storageClass()) {
                 try changes.append(sa, .{
                     .kind = .retype_field,
@@ -232,15 +226,21 @@ pub fn compute(
                 });
                 continue;
             }
-            if (!try fieldEql(sa, hf, wf)) {
-                try changes.append(sa, .{ .kind = .modify_field, .collection = want.name, .field = wf.name });
+            const repair_id = schema.storedFieldNeedsId(have, old_index);
+            if (repair_id or !try fieldEql(sa, hf, wf)) {
+                try changes.append(sa, .{
+                    .kind = .modify_field,
+                    .collection = want.name,
+                    .field = wf.name,
+                    .detail = if (repair_id) "assign a distinct field id" else "",
+                });
             }
         }
 
         // A live field the document omits is a DROP (silent data loss on rebuild).
-        for (have.fields) |hf| {
-            if (schema.isSystemFieldName(hf.name)) continue; // re-injected by the engine
-            if (matchField(want.fields, hf) == null) {
+        for (have.fields, 0..) |hf, i| {
+            if (schema.isInjectedField(have.type, hf.name)) continue;
+            if (std.mem.indexOfScalar(?usize, matches, i) == null) {
                 try changes.append(sa, .{ .kind = .drop_field, .collection = want.name, .field = hf.name });
             }
         }

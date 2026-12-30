@@ -634,6 +634,29 @@ def test_an_auth_collection_still_accepts_a_document_echoing_its_injected_fields
     assert [f["name"] for f in stored] == ["nick"]
 
 
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_apply_keeps_the_type_of_an_existing_collection(binary, data_dir, dry_run, monkeypatch):
+    """A document that leaves the type out updates an auth collection as one, so its engine
+    columns stay; a document that names another type is refused whole."""
+    monkeypatch.setenv("ZIGBASE_LOG_LEVEL", "error")
+    flags = ["--dry-run"] if dry_run else []
+    first = write_doc(data_dir, "users.json", doc(collection("users", [field("nick")], type="auth")))
+    assert run(binary, data_dir, "schema", "apply", first).returncode == 0
+
+    changed = collection("users", [field("nick"), field("bio")], type="base")
+    r = run(binary, data_dir, "schema", "apply", write_doc(data_dir, "other.json", doc(collection("fresh", []), changed)), *flags)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "'users'" in r.stderr and "type cannot be changed" in r.stderr, r.stderr
+    assert not columns(data_dir, "fresh") and "bio" not in columns(data_dir, "users")
+
+    del changed["type"]
+    r = run(binary, data_dir, "schema", "apply", write_doc(data_dir, "none.json", doc(changed)), *flags)
+    assert r.returncode == 0, r.stdout + r.stderr
+    cols = columns(data_dir, "users")
+    assert {"email", "username", "passwordHash", "tokenKey", "verified", "token_epoch"} <= set(cols)
+    assert ("bio" in cols) is not dry_run
+
+
 def test_dump_then_apply_round_trips_an_auth_and_a_base_collection(binary, data_dir):
     """The round-trip property, now that the base-collection parse path refuses reserved
     names: a dump must still re-apply as a no-op for BOTH collection types. It does because

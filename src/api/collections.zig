@@ -118,7 +118,7 @@ pub fn create(ctx: *http.RequestCtx) anyerror!http.Response {
     if (try requireSuperuser(ctx)) |resp| return resp;
     const app = ctx.app.?;
     if (try rejectIfFrozen(ctx, app)) |resp| return resp;
-    const def = schema.parseCollectionInput(ctx.allocator.a, ctx.body) catch |err| switch (err) {
+    const def = schema.parseCollectionInput(ctx.allocator.a, ctx.body, null) catch |err| switch (err) {
         error.InvalidMinPasswordLength => return ApiError.validation(&.{.{
             .field = "options.auth.minPasswordLength",
             .code = codes.s(.validation_value),
@@ -170,17 +170,6 @@ pub fn update(ctx: *http.RequestCtx) anyerror!http.Response {
     const app = ctx.app.?;
     if (try rejectIfFrozen(ctx, app)) |resp| return resp;
     const key = ctx.param("idOrName") orelse return ApiError.notFound().toResponse(ctx.allocator.a);
-    const def = schema.parseCollectionInput(ctx.allocator.a, ctx.body) catch |err| switch (err) {
-        error.InvalidMinPasswordLength => return ApiError.validation(&.{.{
-            .field = "options.auth.minPasswordLength",
-            .code = codes.s(.validation_value),
-            .message = "Minimum password length must be an integer from 0 to 255.",
-        }}).toResponse(ctx.allocator.a),
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return ApiError.badRequest("Invalid request body.").toResponse(ctx.allocator.a),
-    };
-    if (schema.hasEncryptedField(def) and db.poolFieldCipher(app.pool) == null)
-        return ApiError.badRequest("Encrypted fields require ZIGBASE_FIELD_KEY to be configured.").toResponse(ctx.allocator.a);
     const w = app.pool.acquireWriter();
     defer app.pool.releaseWriter();
     const sqlite = db.dbDialect(w).kind == .sqlite;
@@ -190,13 +179,30 @@ pub fn update(ctx: *http.RequestCtx) anyerror!http.Response {
     defer if (w.inTransaction()) w.rollback() catch {};
     try @import("../schema_gen.zig").lock(w);
     const existing = try collections.get(ctx.allocator.a, w, key);
+    // Parsed against the stored collection: an update keeps its type.
+    const def = schema.parseCollectionInput(ctx.allocator.a, ctx.body, if (existing) |old| old.type else null) catch |err| switch (err) {
+        error.InvalidMinPasswordLength => return ApiError.validation(&.{.{
+            .field = "options.auth.minPasswordLength",
+            .code = codes.s(.validation_value),
+            .message = "Minimum password length must be an integer from 0 to 255.",
+        }}).toResponse(ctx.allocator.a),
+        error.CollectionTypeChange => return ApiError.validation(&.{.{
+            .field = schema.type_change.field,
+            .code = schema.type_change.code,
+            .message = schema.type_change.message,
+        }}).toResponse(ctx.allocator.a),
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return ApiError.badRequest("Invalid request body.").toResponse(ctx.allocator.a),
+    };
+    if (schema.hasEncryptedField(def) and db.poolFieldCipher(app.pool) == null)
+        return ApiError.badRequest("Encrypted fields require ZIGBASE_FIELD_KEY to be configured.").toResponse(ctx.allocator.a);
     var def_mut = def;
     if (try prepareOAuthConfig(ctx, &def_mut, existing)) |resp| return resp;
     // The built-in superuser table is not an application schema: permit auth
     // options only, without rebuilding its table or relaxing reserved names.
     if (existing) |old| {
         if (std.mem.eql(u8, old.name, "_superusers")) {
-            if (def_mut.type != .auth or def_mut.fields.len != 0 or def_mut.indexes.len != 0 or
+            if (def_mut.fields.len != 0 or def_mut.indexes.len != 0 or
                 def_mut.listRule != null or def_mut.viewRule != null or def_mut.createRule != null or
                 def_mut.updateRule != null or def_mut.deleteRule != null)
                 return ApiError.badRequest("Superuser updates accept auth options only; omit fields, indexes, and access rules.").toResponse(ctx.allocator.a);
@@ -228,7 +234,7 @@ pub fn update(ctx: *http.RequestCtx) anyerror!http.Response {
         error.NotFound => return ApiError.notFound().toResponse(ctx.allocator.a),
         error.MigrationObjectConflict, error.UnsafeSqliteRebuild => return ApiError.badRequest(collections.last_rebuild_error).toResponse(ctx.allocator.a),
         error.Validation => return validationResponse(ctx),
-        error.Conflict, error.Constraint => return ApiError.conflict("Conflict.").toResponse(ctx.allocator.a),
+        error.Conflict, error.Constraint => return ApiError.conflict(if (collections.last_rebuild_error.len > 0) collections.last_rebuild_error else "Conflict.").toResponse(ctx.allocator.a),
         error.SearchDisabled => return ApiError.badRequest("Full-text search is not enabled in this build; remove `searchable` from the fields.").toResponse(ctx.allocator.a),
         else => return e,
     };
@@ -294,8 +300,8 @@ const TestEnv = struct {
     }
 
     fn superuserToken(env: *TestEnv, a: std.mem.Allocator) ![]const u8 {
-        const w = env.pool.acquireWriter();
-        defer env.pool.releaseWriter();
+        const w = env.app.pool.acquireWriter();
+        defer env.app.pool.releaseWriter();
         try w.exec("INSERT INTO \"_superusers\" (\"id\",\"created\",\"updated\",\"email\",\"username\",\"passwordHash\",\"tokenKey\",\"verified\") VALUES ('su1','','','admin@x.io','','','sutk',1);");
         const key = crypto.deriveKey(env.app.jwt_secret, "sutk");
         return jwt.sign(a, .{ .id = "su1", .collection = "_superusers", .type = .auth, .iat = 0, .exp = 9999999999 }, &key);
@@ -639,4 +645,136 @@ test "R1-4: collection DDL invalidates the metadata cache (negative entry cleare
     var post = try colcache.lease(&cache, w2, a, "cachedcol");
     defer post.release();
     try std.testing.expect(post.col != null);
+}
+
+/// The pool on a private PostgreSQL schema; the reader carries the search path too, because the
+/// token check runs on it.
+const PgEnv = struct {
+    const sn = "zb_update_type";
+    admin: db.Db,
+    pool: db.Pool,
+
+    fn init(self: *PgEnv) !void {
+        if (comptime !@import("build_options").postgres) return error.SkipZigTest;
+        const url = std.testing.environ.getPosix("ZIGBASE_PG_TEST_URL") orelse return error.SkipZigTest;
+        self.admin = try db.Db.openPostgres(std.testing.allocator, std.testing.io, url);
+        errdefer self.admin.close();
+        try self.admin.exec("DROP SCHEMA IF EXISTS " ++ sn ++ " CASCADE;");
+        try self.admin.exec("CREATE SCHEMA " ++ sn ++ ";");
+        self.pool = try db.Pool.init(std.testing.allocator, std.testing.io, url);
+        errdefer self.pool.deinit();
+        {
+            const w = self.pool.acquireWriter();
+            defer self.pool.releaseWriter();
+            try w.exec("SET search_path TO " ++ sn ++ ";");
+            try migrations.run(w);
+        }
+        var r = try self.pool.acquireReader();
+        defer self.pool.releaseReader(&r);
+        try r.exec("SET search_path TO " ++ sn ++ ";");
+    }
+    fn deinit(self: *PgEnv) void {
+        self.pool.deinit();
+        self.admin.exec("DROP SCHEMA " ++ sn ++ " CASCADE;") catch |err|
+            std.log.err("update type test cleanup failed: {s}", .{@errorName(err)});
+        self.admin.close();
+    }
+};
+
+fn updateKeepsType(env: *TestEnv) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const auth_hdr = try a.print("Bearer {s}", .{try env.superuserToken(a)});
+    const Api = struct {
+        env: *TestEnv,
+        arena: *std.heap.ArenaAllocator,
+        auth: []const u8,
+        fn call(self: @This(), comptime handler: anytype, name: []const u8, body: []const u8) !http.Response {
+            const params = [_]http.Param{.{ .key = "idOrName", .value = name }};
+            var ctx = ctxFor(self.env, RequestArena.from(self.arena), .PATCH, "/", body, &params);
+            ctx.authorization = self.auth;
+            return handler(&ctx);
+        }
+        fn exec(self: @This(), sql: [:0]const u8) !void {
+            const w = self.env.app.pool.acquireWriter();
+            defer self.env.app.pool.releaseWriter();
+            try w.exec(sql);
+        }
+        fn expectCredentials(self: @This()) !void {
+            const w = self.env.app.pool.acquireWriter();
+            defer self.env.app.pool.releaseWriter();
+            var st = try w.prepare("SELECT \"email\" || '/' || \"passwordHash\" || '/' || \"tokenKey\" || '/' || \"bio\" FROM people;");
+            defer st.finalize();
+            try std.testing.expect(try st.step());
+            try std.testing.expectEqualStrings("p@x.io/hash/key/hi", st.columnText(0));
+        }
+    };
+    const api = Api{ .env = env, .arena = &arena, .auth = auth_hdr };
+
+    try std.testing.expectEqual(@as(u16, 201), (try api.call(create, "",
+        \\{"name":"people","type":"auth","fields":[{"id":"bio_fid","name":"bio","type":"text"}],"options":{}}
+    )).status);
+    try api.exec("INSERT INTO people (id,created,updated,email,username,\"passwordHash\",\"tokenKey\",bio) VALUES ('p1','','','p@x.io','','hash','key','hi');");
+
+    // A user field renamed to an engine column must survive the rejected PATCH.
+    for ([_][]const u8{
+        \\{"name":"people","fields":[{"id":"bio_fid","name":"email","type":"text"}],"options":{}}
+        ,
+        \\{"name":"people","type":"auth","fields":[{"id":"bio_fid","name":"email","type":"text"}],"options":{}}
+    }) |body| {
+        const res = try api.call(update, "people", body);
+        try std.testing.expectEqual(@as(u16, 400), res.status);
+        try std.testing.expect(std.mem.indexOf(u8, res.body, "\"email\":{\"code\":\"validation_reserved_name\"") != null);
+        try api.expectCredentials();
+        const stored = try api.call(get, "people", "");
+        try std.testing.expect(std.mem.indexOf(u8, stored.body, "\"id\":\"bio_fid\"") != null);
+    }
+
+    // No type: still an auth collection, whether or not the body repeats the engine's fields.
+    for ([_][]const u8{
+        \\{"name":"people","fields":[{"id":"bio_fid","name":"bio","type":"text"},{"id":"one_fid","name":"one","type":"text"}],"options":{}}
+        ,
+        \\{"name":"people","type":null,"fields":[{"id":"_email","name":"email","type":"email"},{"id":"bio_fid","name":"bio","type":"text"},{"id":"one_fid","name":"one","type":"text"}],"options":{}}
+    }) |body| {
+        const res = try api.call(update, "people", body);
+        try std.testing.expectEqual(@as(u16, 200), res.status);
+        try std.testing.expect(std.mem.indexOf(u8, res.body, "\"type\":\"auth\"") != null);
+        try api.expectCredentials();
+    }
+    // Another type is refused, and nothing of the request is applied.
+    for ([_][]const u8{ "base", "view", "nonsense" }) |t| {
+        const res = try api.call(update, "people", try a.print("{{\"name\":\"people\",\"type\":\"{s}\",\"fields\":[{{\"id\":\"two_fid\",\"name\":\"two\",\"type\":\"text\"}}],\"options\":{{}}}}", .{t}));
+        try std.testing.expectEqual(@as(u16, 400), res.status);
+        try std.testing.expect(std.mem.indexOf(u8, res.body, "\"type\":{\"code\":\"validation_value\"") != null);
+        try api.expectCredentials();
+    }
+    try std.testing.expect(std.mem.indexOf(u8, (try api.call(get, "people", "")).body, "\"two\"") == null);
+    try std.testing.expectEqual(@as(u16, 200), (try api.call(update, "_superusers",
+        \\{"name":"_superusers","options":{"auth":{"minPasswordLength":9}}}
+    )).status);
+
+    // A tenant-owned base collection keeps its unique values per tenant.
+    const slugs = "\"fields\":[{\"id\":\"acct_fid\",\"name\":\"account\",\"type\":\"text\"},{\"id\":\"slug_fid\",\"name\":\"slug\",\"type\":\"text\",\"unique\":true}],\"options\":{\"tenant\":{\"field\":\"account\"}}}";
+    try std.testing.expectEqual(@as(u16, 201), (try api.call(create, "", "{\"name\":\"slugs\"," ++ slugs)).status);
+    try api.exec("INSERT INTO slugs (id,created,updated,account,slug) VALUES ('a','','','acct-a','x');");
+    try std.testing.expectEqual(@as(u16, 400), (try api.call(update, "slugs", "{\"name\":\"slugs\",\"type\":\"auth\"," ++ slugs)).status);
+    try api.exec("INSERT INTO slugs (id,created,updated,account,slug) VALUES ('b','','','acct-b','x');");
+    try std.testing.expectError(error.ExecFailed, api.exec("INSERT INTO slugs (id,created,updated,account,slug) VALUES ('a2','','','acct-a','x');"));
+}
+
+test "an update keeps the collection's type and its engine-owned columns (sqlite)" {
+    var env = try TestEnv.init();
+    defer env.deinit();
+    try updateKeepsType(env);
+}
+
+test "an update keeps the collection's type and its engine-owned columns (postgres)" {
+    if (!@import("build_options").postgres) return error.SkipZigTest;
+    var pg: PgEnv = undefined;
+    try pg.init();
+    defer pg.deinit();
+    // Only `app` is used: it points at the PostgreSQL pool.
+    var env = TestEnv{ .tmp = undefined, .pool = undefined, .app = .{ .allocator = std.testing.allocator, .io = std.testing.io, .pool = &pg.pool } };
+    try updateKeepsType(&env);
 }

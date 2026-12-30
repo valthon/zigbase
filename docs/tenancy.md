@@ -222,11 +222,11 @@ same connection first. SQLite object-name collisions are checked without case se
 including indexes attached to other tables. Migrate those objects explicitly first; ambiguous SQL identifier references are treated
 conservatively as dependencies.
 
-Auth collections keep table-wide uniqueness at startup and on API updates. Configured `identityFields`
-receive global partial unique indexes over non-empty values, and declared unique fields stay
-global. With the default `["email"]` identity, this change adds no username uniqueness;
-existing duplicate non-empty usernames remain accepted. Adding `tenant_field` does not opt
-an auth collection into per-tenant uniqueness.
+Auth collections are unique table-wide, with or without a `tenant_field`: a field marked `unique`
+gets a constraint on its column, and changing the flag through the collections API adds or drops
+that constraint. Configured `identityFields` separately receive global partial unique indexes over
+non-empty values, which the flag does not touch. With the default `["email"]` identity, usernames
+may repeat.
 
 Startup verifies each configured identity index, including for runtime-created collections.
 A same-name migration object is adopted only if its definition matches the required unique

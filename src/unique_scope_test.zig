@@ -1,5 +1,5 @@
 //! Field-level `.unique` on tenant-owned base collections (#498): enforced per owning account
-//! by a composite `UNIQUE (<tenant_field>, <field>)`. Auth collections remain table-wide. Every scenario runs
+//! by a composite `UNIQUE (<tenant_field>, <field>)`. Auth collections are always table-wide. Every scenario runs
 //! on SQLite and, under `-Dpostgres=true` with `ZIGBASE_PG_TEST_URL` set, on PostgreSQL (each PG
 //! test in a private, dropped-on-teardown schema). Covers fresh creation, the explicit global
 //! `.indexes` escape hatch, the startup upgrade of a pre-#498 table (comptime `.collections` path
@@ -366,6 +366,315 @@ test "tenant auth identity fields are supported and stay global on update and bo
     try tenantAuthGlobal(.postgres);
 }
 
+/// `slugs` as an auth collection, owned by a tenant field that must never scope its uniqueness.
+fn authSlugs(fields: []const schema.Field, identities: []const []const u8) schema.Collection {
+    return .{ .id = "", .name = "slugs", .type = .auth, .fields = fields, .options = .{ .tenant_field = "account", .auth = .{ .identityFields = identities } } };
+}
+
+fn slugFields(unique: bool) [2]schema.Field {
+    var fields = fields_plain;
+    fields[1].unique = unique;
+    return fields;
+}
+
+fn updateSlugs(w: *db.Db, def: schema.Collection) !void {
+    const updated = try collections.update(std.testing.allocator, std.testing.io, w, "slugs", def);
+    updated.deinit(std.testing.allocator);
+}
+
+fn expectSlugUnique(w: *db.Db, unique: bool) !void {
+    const live = (try collections.get(std.testing.allocator, w, "slugs")).?;
+    defer live.deinit(std.testing.allocator);
+    try std.testing.expectEqual(unique, schema.fieldByName(live, "slug").?.unique);
+    const counts = try constraintCounts(w);
+    try std.testing.expectEqual(@as(i64, @intFromBool(unique)), counts.global);
+    try std.testing.expectEqual(@as(i64, 0), counts.scoped);
+}
+
+fn authUniqueToggle(comptime backend: Backend) !void {
+    const a = std.testing.allocator;
+    var c = try Conn.open(backend, "auth_toggle");
+    defer c.deinit();
+    const w = &c.db;
+    const off = slugFields(false);
+    const on = slugFields(true);
+    const col = try collections.create(a, std.testing.io, w, authSlugs(&off, &.{"email"}));
+    defer col.deinit(a);
+    // Indexes on the same column are not the field's constraint and survive every toggle.
+    try w.exec("CREATE UNIQUE INDEX migration_owned_slug ON slugs (slug) WHERE account = 'indexed';");
+    const email_index = try IdentityObject.readNamed(a, w, "idx_auth_slugs_email");
+    defer email_index.deinit(a);
+
+    try updateSlugs(w, authSlugs(&on, &.{"email"}));
+    try expectSlugUnique(w, true);
+    try std.testing.expect(insert(w, "a", "acct-a", "shared"));
+    try std.testing.expect(!insert(w, "b", "acct-a", "shared"));
+    try std.testing.expect(!insert(w, "b", "acct-b", "shared")); // table-wide, not per tenant
+
+    try updateSlugs(w, authSlugs(&off, &.{"email"}));
+    try expectSlugUnique(w, false);
+    try std.testing.expect(insert(w, "b", "acct-b", "shared"));
+
+    // Stored duplicates refuse the change, and the columns added with it.
+    const generation = try schema_gen.read(w);
+    const extra = [_]schema.Field{ on[0], on[1], .{ .id = "extra_fid", .name = "extra", .options = .{ .text = .{} } } };
+    try std.testing.expectError(error.Constraint, collections.update(a, std.testing.io, w, "slugs", authSlugs(&extra, &.{"email"})));
+    try std.testing.expect(!w.inTransaction());
+    try std.testing.expectEqual(generation, try schema_gen.read(w));
+    try expectSlugUnique(w, false);
+    try std.testing.expectError(error.ExecFailed, w.exec("SELECT extra FROM slugs;"));
+    try std.testing.expectEqual(@as(i64, 2), try count(w, "SELECT count(*) FROM slugs WHERE slug='shared';"));
+
+    try w.exec("DELETE FROM slugs WHERE id='b';");
+    try updateSlugs(w, authSlugs(&on, &.{"email"}));
+    try expectSlugUnique(w, true);
+    try std.testing.expect(!insert(w, "b", "acct-b", "shared"));
+
+    // The injected fields neither gain nor lose anything: email keeps its partial identity
+    // index, and username stays free to repeat.
+    try std.testing.expect(try indexExists(w, "migration_owned_slug"));
+    const email_after = try IdentityObject.readNamed(a, w, "idx_auth_slugs_email");
+    defer email_after.deinit(a);
+    if (backend == .postgres) try std.testing.expectEqual(email_index.oid, email_after.oid);
+    try std.testing.expectEqualStrings(email_index.definition, email_after.definition);
+    try w.exec("INSERT INTO slugs(id,email,username,slug) VALUES('u1','','same','one'),('u2','','same','two'),('u3','x@example.com','same','three');");
+    try std.testing.expectError(error.ExecFailed, w.exec("INSERT INTO slugs(id,email,slug) VALUES('u4','x@example.com','four');"));
+}
+
+test "an auth collection's unique flag is enforced table-wide on every toggle (sqlite)" {
+    try authUniqueToggle(.sqlite);
+}
+test "an auth collection's unique flag is enforced table-wide on every toggle (postgres)" {
+    try authUniqueToggle(.postgres);
+}
+
+/// Missing values may repeat and empty text may not, however the flag got there.
+fn authUniqueNullAndEmpty(comptime backend: Backend) !void {
+    const a = std.testing.allocator;
+    const off = slugFields(false);
+    const on = slugFields(true);
+    for ([_]bool{ false, true }) |auth| for ([_]bool{ false, true }) |at_creation| {
+        var c = try Conn.open(backend, "auth_null_empty");
+        defer c.deinit();
+        const w = &c.db;
+        var def = authSlugs(if (at_creation) &on else &off, &.{"email"});
+        if (!auth) {
+            def.type = .base;
+            def.options = .{};
+        }
+        const col = try collections.create(a, std.testing.io, w, def);
+        defer col.deinit(a);
+        try w.exec("INSERT INTO slugs(id) VALUES('n1'),('n2');");
+        try std.testing.expect(insert(w, "e1", "", ""));
+        def.fields = &on;
+        if (!at_creation) try updateSlugs(w, def);
+        try w.exec("INSERT INTO slugs(id) VALUES('n3');");
+        try std.testing.expect(!insert(w, "e2", "", ""));
+    };
+}
+
+test "unique treats NULL and empty text alike on base and auth collections (sqlite)" {
+    try authUniqueNullAndEmpty(.sqlite);
+}
+test "unique treats NULL and empty text alike on base and auth collections (postgres)" {
+    try authUniqueNullAndEmpty(.postgres);
+}
+
+/// The flag's constraint and the identity's partial index are separate objects.
+fn authUniqueIdentityField(comptime backend: Backend) !void {
+    const a = std.testing.allocator;
+    var c = try Conn.open(backend, "auth_identity_flag");
+    defer c.deinit();
+    const w = &c.db;
+    const off = slugFields(false);
+    const on = slugFields(true);
+    const col = try collections.create(a, std.testing.io, w, authSlugs(&off, &.{"email"}));
+    defer col.deinit(a);
+
+    // Flag and identity switched on in one request.
+    try updateSlugs(w, authSlugs(&on, &.{ "email", "slug" }));
+    try expectSlugUnique(w, true);
+    const partial = try IdentityObject.read(a, w);
+    defer partial.deinit(a);
+    try std.testing.expect(insert(w, "e1", "acct-a", ""));
+    try std.testing.expect(!insert(w, "e2", "acct-b", ""));
+
+    // Flag off: only the partial index is left, so non-empty values still may not repeat.
+    try updateSlugs(w, authSlugs(&off, &.{ "email", "slug" }));
+    try expectSlugUnique(w, false);
+    if (backend == .postgres) try partial.expectUnchanged(a, w);
+    try std.testing.expect(insert(w, "e2", "acct-b", ""));
+    try std.testing.expect(insert(w, "s1", "acct-a", "shared"));
+    try std.testing.expect(!insert(w, "s2", "acct-b", "shared"));
+
+    // Flag on while the field stops being an identity.
+    try w.exec("DELETE FROM slugs WHERE id='e2';");
+    try updateSlugs(w, authSlugs(&on, &.{"email"}));
+    try expectSlugUnique(w, true);
+    try std.testing.expect(!insert(w, "e2", "acct-b", ""));
+    try std.testing.expect(!insert(w, "s2", "acct-b", "shared"));
+}
+
+test "a unique flag on an auth identity field leaves its partial index alone (sqlite)" {
+    try authUniqueIdentityField(.sqlite);
+}
+test "a unique flag on an auth identity field leaves its partial index alone (postgres)" {
+    try authUniqueIdentityField(.postgres);
+}
+
+fn authUniqueRenameRetype(comptime backend: Backend) !void {
+    const a = std.testing.allocator;
+    var c = try Conn.open(backend, "auth_rename");
+    defer c.deinit();
+    const w = &c.db;
+    var fields = slugFields(false);
+    const col = try collections.create(a, std.testing.io, w, authSlugs(&fields, &.{"email"}));
+    defer col.deinit(a);
+    try std.testing.expect(insert(w, "a", "acct-a", "7"));
+
+    // Renamed and made unique.
+    fields[1].name = "code";
+    fields[1].unique = true;
+    try updateSlugs(w, authSlugs(&fields, &.{"email"}));
+    try expectConstraint(w, "INSERT INTO slugs(id,account,code) VALUES('b','acct-b','7');");
+
+    // Retyped while unique, then renamed and made not unique.
+    fields[1].options = .{ .number = .{ .mode = .int } };
+    try updateSlugs(w, authSlugs(&fields, &.{"email"}));
+    try expectConstraint(w, "INSERT INTO slugs(id,account,code) VALUES('b','acct-b',7);");
+    fields[1].name = "slug";
+    fields[1].unique = false;
+    try updateSlugs(w, authSlugs(&fields, &.{"email"}));
+    try expectSlugUnique(w, false);
+    try w.exec("INSERT INTO slugs(id,account,slug) VALUES('b','acct-b',7);");
+    try w.exec("DELETE FROM slugs WHERE id='b';");
+
+    // Retyped and made unique.
+    fields[1].options = .{ .text = .{} };
+    fields[1].unique = true;
+    try updateSlugs(w, authSlugs(&fields, &.{"email"}));
+    try expectSlugUnique(w, true);
+    try std.testing.expect(!insert(w, "b", "acct-b", "7"));
+}
+
+test "an auth field renamed or retyped with its unique flag is enforced (sqlite)" {
+    try authUniqueRenameRetype(.sqlite);
+}
+test "an auth field renamed or retyped with its unique flag is enforced (postgres)" {
+    try authUniqueRenameRetype(.postgres);
+}
+
+test "SQLite rebuild reports the duplicate field for global, tenant and auth uniqueness" {
+    const a = std.testing.allocator;
+    for ([_]enum { base, tenant, auth }{ .base, .tenant, .auth }) |kind| {
+        var conn = try Conn.open(.sqlite, "duplicate_slug");
+        defer conn.deinit();
+        const w = &conn.db;
+        var fields = slugFields(false);
+        var def = slugs(if (kind == .base) null else "account", &.{});
+        if (kind == .auth) def.type = .auth;
+        def.fields = &fields;
+        const col = try collections.create(a, std.testing.io, w, def);
+        defer col.deinit(a);
+        try std.testing.expect(insert(w, "a", "acct-a", "repeat"));
+        try std.testing.expect(insert(w, "b", if (kind == .tenant) "acct-a" else "acct-b", "repeat"));
+
+        fields[1].unique = true;
+        try std.testing.expectError(error.Constraint, collections.update(a, std.testing.io, w, "slugs", def));
+        try std.testing.expectEqualStrings(
+            "Collection 'slugs': field 'slug' is unique, but stored records repeat a value; make the values distinct, then retry.",
+            collections.last_rebuild_error,
+        );
+        try expectSlugUnique(w, false);
+        try std.testing.expectEqual(@as(i64, 2), try count(w, "SELECT count(*) FROM slugs WHERE slug='repeat';"));
+    }
+}
+
+test "SQLite rebuild keeps a declared index failure distinct from a field conflict" {
+    const a = std.testing.allocator;
+    var conn = try Conn.open(.sqlite, "duplicate_index");
+    defer conn.deinit();
+    const w = &conn.db;
+    var fields = slugFields(false);
+    var def = slugs(null, &.{});
+    def.fields = &fields;
+    const col = try collections.create(a, std.testing.io, w, def);
+    defer col.deinit(a);
+    try std.testing.expect(insert(w, "a", "acct-a", "first"));
+    try std.testing.expect(insert(w, "b", "acct-a", "second"));
+
+    fields[1].unique = true;
+    def.indexes = &.{.{ .name = "idx_slugs_account", .fields = &.{"account"}, .unique = true }};
+    try std.testing.expectError(error.ExecFailed, collections.update(a, std.testing.io, w, "slugs", def));
+    try std.testing.expectEqualStrings("", collections.last_rebuild_error);
+    try expectSlugUnique(w, false);
+    try std.testing.expectEqual(@as(i64, 2), try count(w, "SELECT count(*) FROM slugs WHERE account='acct-a';"));
+}
+
+// PostgreSQL auth updates used to store the flag without its constraint. Only a change of the
+// flag touches the constraint: other updates and starts go through, duplicates or not.
+test "a stored unique flag without its constraint is enforced once it is switched off and on (postgres)" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |auth| {
+        var c = try Conn.open(.postgres, "auth_unenforced");
+        defer c.deinit();
+        const w = &c.db;
+        const off = slugFields(false);
+        const on = slugFields(true);
+        var def = authSlugs(&on, &.{"email"});
+        if (!auth) {
+            def.type = .base;
+            def.options = .{};
+        }
+        const col = try collections.create(a, std.testing.io, w, def);
+        defer col.deinit(a);
+        try w.exec("ALTER TABLE slugs DROP CONSTRAINT slugs_slug_key;");
+        try std.testing.expect(insert(w, "a", "acct-a", "shared"));
+        try std.testing.expect(insert(w, "b", "acct-b", "shared"));
+
+        const extra = [_]schema.Field{ on[0], on[1], .{ .id = "extra_fid", .name = "extra", .options = .{ .text = .{} } } };
+        def.fields = &extra;
+        try collections.ensureAllUniqueScopes(a, std.testing.io, w);
+        try provision.applySpecs(a, std.testing.io, w, &.{def});
+        def.listRule = "";
+        try updateSlugs(w, def);
+        try std.testing.expectEqual(@as(i64, 0), (try constraintCounts(w)).global);
+
+        def.fields = &off;
+        try updateSlugs(w, def);
+        def.fields = &on;
+        try std.testing.expectError(error.Constraint, collections.update(a, std.testing.io, w, "slugs", def));
+        try std.testing.expect(std.mem.indexOf(u8, collections.last_rebuild_error, "Collection 'slugs': field 'slug'") != null);
+        try w.exec("DELETE FROM slugs WHERE id='b';");
+        try updateSlugs(w, def);
+        try expectSlugUnique(w, true);
+        try std.testing.expect(!insert(w, "b", "acct-b", "shared"));
+    }
+}
+
+/// A flag changed in `.collections` on an existing field is reported and skipped, not applied.
+fn authUniqueStartup(comptime backend: Backend) !void {
+    const a = std.testing.allocator;
+    const off = slugFields(false);
+    const on = slugFields(true);
+    for ([_]bool{ false, true }) |live_unique| {
+        var c = try Conn.open(backend, "auth_startup");
+        defer c.deinit();
+        const w = &c.db;
+        try provision.applySpecs(a, std.testing.io, w, &.{authSlugs(if (live_unique) &on else &off, &.{"email"})});
+        try provision.applySpecs(a, std.testing.io, w, &.{authSlugs(if (live_unique) &off else &on, &.{"email"})});
+        try collections.ensureAllUniqueScopes(a, std.testing.io, w);
+        try expectSlugUnique(w, live_unique);
+    }
+}
+
+test "startup leaves an auth collection's changed unique flag to a migration (sqlite)" {
+    try authUniqueStartup(.sqlite);
+}
+test "startup leaves an auth collection's changed unique flag to a migration (postgres)" {
+    try authUniqueStartup(.postgres);
+}
+
 test "SQLite rebuild regenerates engine FTS triggers after a searchable field rename" {
     if (!@import("search/fts.zig").enabled) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -459,8 +768,9 @@ test "auth identity changes retain engine indexes and custom replacements (postg
         try std.testing.expect(try indexExists(w, "idx_auth_slugs_slug"));
         try std.testing.expect(try indexExists(w, "idx_auth_slugs_migration"));
         try std.testing.expect(insert(w, "a", "acct-a", "shared"));
-        // main leaves the original global field constraint in place on PostgreSQL.
-        try std.testing.expect(!insert(w, "b", "acct-b", "shared"));
+        // The field's constraint went with its flag; a generated identity index still refuses.
+        try std.testing.expectEqual(@as(i64, 0), (try constraintCounts(w)).global);
+        try std.testing.expectEqual(custom, insert(w, "b", "acct-b", "shared"));
         // Email identity uniqueness remains when tenancy is removed.
         try w.exec("DELETE FROM slugs;");
         def.options.tenant_field = null;
@@ -1624,4 +1934,49 @@ test "PostgreSQL identity uniqueness follows column collation including nondeter
     try w.exec("INSERT INTO members VALUES('other','alice@example.com');");
     try std.testing.expectEqual(@as(i64, 2), try count(w, "SELECT count(*) FROM members WHERE email='Alice@example.com' AND email!='';"));
     try std.testing.expectError(error.AuthIdentityIndexConflict, identity.verify(a, w, "members", "email"));
+}
+
+/// The type is part of what an update may not change: a definition of another type names other
+/// engine-owned columns and constraints than the table has.
+fn updateRefusesAnotherType(comptime backend: Backend) !void {
+    const a = std.testing.allocator;
+    var c = try Conn.open(backend, "type");
+    defer c.deinit();
+    const w = &c.db;
+    const owned = try collections.create(a, std.testing.io, w, slugs("account", &.{}));
+    defer owned.deinit(a);
+    const fields = [_]schema.Field{.{ .id = "bio_fid", .name = "bio", .options = .{ .text = .{} } }};
+    const people = try collections.create(a, std.testing.io, w, .{ .id = "", .name = "people", .type = .auth, .fields = &fields });
+    defer people.deinit(a);
+    try w.exec("INSERT INTO people (id,created,updated,email,username,\"passwordHash\",\"tokenKey\") VALUES ('p1','','','p@x.io','','hash','key');");
+    const generation = try schema_gen.read(w);
+
+    var as_auth = slugs("account", &.{});
+    as_auth.type = .auth;
+    const as_base = schema.Collection{ .id = "", .name = "people", .fields = &fields };
+    for ([_]schema.Collection{ as_auth, as_base }) |def| {
+        try std.testing.expectError(error.Validation, collections.update(a, std.testing.io, w, def.name, def));
+        const errs = collections.last_errors.?;
+        defer a.free(errs);
+        collections.last_errors = null;
+        try std.testing.expectEqual(@as(usize, 1), errs.len);
+        try std.testing.expectEqualStrings("type", errs[0].field);
+    }
+    try std.testing.expectEqual(generation, try schema_gen.read(w));
+    try expectTenantScoped(w, "kept");
+    try std.testing.expectEqual(@as(i64, 1), try count(w, "SELECT count(*) FROM people WHERE email='p@x.io' AND \"passwordHash\"='hash' AND \"tokenKey\"='key';"));
+
+    // Startup provisioning keeps the stored type as well.
+    try provision.applySpecs(a, std.testing.io, w, &.{as_base});
+    const live = (try collections.get(a, w, "people")).?;
+    defer live.deinit(a);
+    try std.testing.expectEqual(schema.CollectionType.auth, live.type);
+    try std.testing.expectEqual(@as(i64, 1), try count(w, "SELECT count(*) FROM people WHERE \"passwordHash\"='hash';"));
+}
+
+test "an update naming another collection type is refused and changes nothing (sqlite)" {
+    try updateRefusesAnotherType(.sqlite);
+}
+test "an update naming another collection type is refused and changes nothing (postgres)" {
+    try updateRefusesAnotherType(.postgres);
 }
