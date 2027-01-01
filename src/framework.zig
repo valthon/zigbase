@@ -5052,20 +5052,13 @@ fn bootApp(
             };
             try provision.applySpecs(allocator, io, w, resolved2);
         }
-        if (comptime build_options.sync) {
-            if (opts.sync) |config_sync| {
-                for (config_sync.collections) |entry| {
-                    @import("sync.zig").checkLive(allocator, w, entry, opts.tenancy.enabled) catch |err| {
-                        std.log.err("sync enrollment failed for '{s}' ({s})", .{ entry.name, @errorName(err) });
-                        return err;
-                    };
-                }
-            }
-        }
         // #498: a tenant-owned collection created before field-level unique became per-tenant
         // still enforces it table-wide. `.collections` provisioning converges the comptime ones;
         // this converges every collection, including those created through the collections API.
         try collections_mod.ensureAllUniqueScopes(allocator, io, w);
+        if (comptime build_options.sync) {
+            if (opts.sync) |enrollment| try @import("sync.zig").initialize(allocator, w, enrollment, opts.tenancy.enabled);
+        }
         // Fail-closed for RUNTIME-created encrypted fields (Theme B1, gap #102). The
         // comptime guard above only sees the `.collections` literal; a collection whose
         // encrypted field was added at runtime (via the superuser collections API while a

@@ -463,6 +463,7 @@ test {
     _ = @import("api/error.zig");
     _ = @import("api/health.zig");
     _ = @import("sync.zig");
+    if (@import("build_options").sync) _ = @import("sync_revisions.zig");
     _ = @import("idempotency.zig");
     if (@import("build_options").rest_idempotency) _ = @import("rest_idempotency.zig");
     _ = @import("api/meta.zig");

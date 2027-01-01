@@ -144,6 +144,14 @@ jobs:
         run: mise exec zig@0.17.1 -- zig build check-scheduler-contracts check-memory-job-contracts -Dcpu=baseline
       - name: Admission and realtime compile contracts
         run: mise exec zig@0.17.1 -- zig build check-admission-contracts check-realtime-cap-contracts
+      - name: Collection sync enrollment contracts and SQLite revisions
+        run: |
+          mise exec zig@0.17.1 -- zig build check-sync-contracts
+          mise exec zig@0.17.1 -- zig build check-sync-contracts test-sync sync-fixture -Dsync=true
+          nm --defined-only zig-out/bin/zigbase > "$RUNNER_TEMP/sync-off"
+          nm --defined-only zig-out/bin/sync-fixture > "$RUNNER_TEMP/sync-on"
+          if grep -F 'sync_revisions.' "$RUNNER_TEMP/sync-off"; then exit 1; fi
+          grep -F 'sync_revisions.Objects.install' "$RUNNER_TEMP/sync-on"
       - name: Disabled agent CLI rejects discovery and diagnostics
         run: mise exec python@3.13 -- python scripts/check-disabled-agent-cli.py zig-out-devtools-off/bin/zigbase
       - name: Gating invariant (absent-symbols check)
@@ -321,6 +329,8 @@ jobs:
         run: scripts/zig-fetch.sh
       - name: Unit + PostgreSQL driver tests (-Dpostgres=true -Dvector=true)
         run: mise exec zig@0.17.1 -- zig build test --summary all -Dpostgres=true -Dvector=true -Dquery-workbench=true -Ddurable-realtime=true -Drest-idempotency=true
+      - name: Collection sync revisions on SQLite and PostgreSQL
+        run: mise exec zig@0.17.1 -- zig build test-sync -Dsync=true -Dpostgres=true
       - name: PostgreSQL workbench paired gating and live HTTP
         run: |
           mise exec zig@0.17.1 -- zig build query-workbench-fixture -Dpostgres=true --prefix zig-out/workbench-off

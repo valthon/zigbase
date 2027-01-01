@@ -237,6 +237,7 @@ pub fn rename(alloc: std.mem.Allocator, io: std.Io, w: *db.Db, from: []const u8,
     if (old.system or !schema.isValidIdentifier(old.name)) return error.SystemCollectionRename;
     if (old.name.len > 55 or std.mem.endsWith(u8, old.name, "_fts")) return error.InvalidRenameName;
     if (old.rename_epoch == std.math.maxInt(i64)) return error.RenameEpochExhausted;
+    const tracked = if (comptime @import("build_options").sync) try @import("sync_revisions.zig").detach(a, w, old) else false;
     try @import("collection_rename_indexes.zig").preflight(a, w, old, to);
     if ((try collections.get(a, w, to)) != null or try objectExists(a, w, to)) return error.Conflict;
     for ([_][]const u8{ "_fts", "_fts_ai", "_fts_ad", "_fts_au", "_fts_idx", "_fts_data", "_fts_docsize", "_fts_config", "_fts_content" }) |suffix| {
@@ -333,6 +334,7 @@ pub fn rename(alloc: std.mem.Allocator, io: std.Io, w: *db.Db, from: []const u8,
     var renamed = old;
     renamed.name = to;
     if (fts.isSearchable(old)) try fts.ensureIndex(a, w, renamed);
+    if (tracked) try @import("sync_revisions.zig").install(a, w, renamed);
     try generation.bump(w);
     if (nested) try w.exec("RELEASE SAVEPOINT zb_collection_rename;") else try w.commit();
 }

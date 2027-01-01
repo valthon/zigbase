@@ -113,10 +113,32 @@ fn checkCollection(allocator: std.mem.Allocator, col: schema.Collection, entry: 
     try deps.check(allocator, col.updateRule);
 }
 
-pub fn checkLive(allocator: std.mem.Allocator, conn: *@import("db.zig").Db, entry: Enrollment, tenancy: bool) !void {
+/// Returns the validated live definition, owned by the caller.
+fn checkLive(allocator: std.mem.Allocator, conn: *@import("db.zig").Db, entry: Enrollment, tenancy: bool) !schema.Collection {
     const col = try @import("collections.zig").getByName(allocator, conn, entry.name) orelse return error.SyncUnknownCollection;
-    defer col.deinit(allocator);
+    errdefer col.deinit(allocator);
     try checkCollection(allocator, col, entry, tenancy);
+    return col;
+}
+
+/// Validate and install the entire allowlist atomically after provisioning.
+pub fn initialize(allocator: std.mem.Allocator, w: *@import("db.zig").Db, config: Config, tenancy: bool) !void {
+    try w.beginImmediate();
+    errdefer w.rollback() catch |err| std.log.err("sync startup rollback failed ({s})", .{@errorName(err)});
+    try @import("collection_rename_indexes.zig").rejectTemporaryRelations(w);
+    if (@import("db.zig").dbDialect(w).kind == .sqlite) {
+        var fk = try w.prepare("PRAGMA foreign_keys;");
+        defer fk.finalize();
+        if (!try fk.step() or fk.columnInt(0) != 1) return error.SyncForeignKeysRequired;
+    }
+    try @import("schema_gen.zig").lock(w);
+    for (config.collections) |entry| {
+        errdefer std.log.warn("sync enrollment failed for collection '{s}'", .{entry.name});
+        const col = try checkLive(allocator, w, entry, tenancy);
+        defer col.deinit(allocator);
+        try @import("sync_revisions.zig").ensure(allocator, w, col);
+    }
+    try w.commit();
 }
 
 const task = Enrollment{ .name = "tasks", .writable = &.{"title"} };
@@ -201,7 +223,7 @@ fn checkPersistedRules(d: *@import("db.zig").Db) !void {
     try std.testing.expectError(error.SyncUnknownCollection, checkLive(a, d, task, false));
     const created = try collections.create(a, std.testing.io, d, definition);
     defer created.deinit(a);
-    try checkLive(a, d, task, false);
+    (try checkLive(a, d, task, false)).deinit(a);
     var rules = collections.Rules.from(created);
     rules.update = "title = @request.auth.secret";
     try collections.updateRules(a, d, created.id, rules);

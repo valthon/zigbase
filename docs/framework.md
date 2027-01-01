@@ -1917,9 +1917,10 @@ you. An empty ledger does not prevent migration.
 
 ### Collection sync preflight
 
-The experimental `-Dsync=true` flag enables **validation only**. Enrolling a collection
-checks the live schema at application startup after provisioning. It adds no routes,
-revision tables, receipts or background tasks. Existing record APIs keep their usual rules.
+The experimental `-Dsync=true` flag compiles enrollment checks and transactional
+record revisions. Startup validates enrolled collections after provisioning and
+installs revision tracking on SQLite and PostgreSQL. Existing APIs keep their
+usual rules. There are no sync endpoints, sync receipts or client APIs yet.
 
 For an existing `tasks` collection with a writable text field named `title`, add this
 to the application configuration (using `zb` for the ZigBase import).
@@ -1945,6 +1946,48 @@ request method, active tenant ID and role on tenant-owned collections, and writa
 request data on update. Relationship traversal, membership lists and arbitrary auth
 fields fail preflight. These checks classify dependencies only. They grant no access.
 Restart to recheck edits made after boot.
+
+#### Revision storage and migrations
+
+The first enrolled startup takes a writer lock, installs a private revision table
+and triggers per collection, and backfills existing records. Budget for one extra
+row and primary-key entry per record and for a scan during startup. All enrolled
+collections share one installation transaction. A failed installation rolls back
+that transaction. Earlier application migrations and provisioning have their own
+transaction boundaries.
+
+Each insert and update, including a no-op, gets a fresh opaque revision. Reverting
+an edit or reusing a deleted record ID cannot restore the old revision. Deletes
+cascade to the revision table. Rollback restores both the record and its revision.
+Use stable record IDs and keep foreign keys and triggers enabled on every writer.
+Reading a revision confers no permission to read a record.
+
+A normal restart checks trigger definitions and row coverage and keeps revisions.
+ZigBase table rebuilds and collection renames refresh revisions in the schema
+transaction. Adjust the configured name after a rename. Deleting a collection
+removes its revision objects. Use sync-enabled binaries for schema operations
+while a database contains revision tables. Other binaries still run persisted
+database triggers on ordinary writes.
+
+**Removing the flag or allowlist alone leaves the database objects in place.**
+Before disabling sync, remove the enrollment and run a new transactional
+application migration in a sync-enabled binary with all other writers stopped.
+
+```zig
+fn detachTasks(m: *zb.Migrator) !void {
+    try m.detachSyncRevisions("tasks");
+}
+```
+
+Use the same migration before custom table replacement or after restoring a
+database. For a restore, use a fresh migration ID that the restored database has
+never applied. Keep enrollment enabled to backfill fresh revisions at the next
+startup. Detachment requires an active transaction and verified tracking objects.
+If a trigger is missing or modified, startup refuses enrollment. Restore a known
+good schema before detaching. Missing rows with intact objects can be repaired
+by detaching and re-enrolling offline. Do not bypass triggers, truncate tables,
+or modify internal objects directly. Startup cannot detect historical edits made
+while tracking was bypassed if coverage and definitions have since been restored.
 
 ### REST record idempotency
 
@@ -6668,7 +6711,7 @@ code to comptime-dead when off, so a build that doesn't need a feature doesn't p
 | `-Dimage-thumbnails` | off | Named PNG/JPEG/WebP derivatives on built-in local storage via a trusted external ImageMagick executable; configure `.files.thumbnails`. Subprocess support, routes and admission state are excluded when off; no image codec is linked. See [thumbnails](thumbnails.md). |
 | `-Dresumable-uploads` | off | Principal-bound network-resume for file fields on existing records. Process-local by default, fully buffered, configurable session/byte/chunk/expiry budgets. SQLite restart persistence requires the additional `-Ddurable-resumable-uploads` flag and `.files.resumable.durable = true`; neither mode provides cross-instance durability. See [resumable uploads](resumable-uploads.md). |
 | `-Ddurable-resumable-uploads` | off | Compile SQLite/local upload persistence; requires `-Dresumable-uploads=true` and `.files.resumable.durable = true` to activate. Single-owner process-restart recovery with atomic completion receipts; still fully buffered, not cross-instance or power-loss durability. See [persistence limits](resumable-uploads.md#sqlite-process-restart-persistence). |
-| `-Dsync` | off | Compile startup checks for collection sync enrollment. |
+| `-Dsync` | off | Compile collection enrollment and transactional record revisions. |
 | `-Drest-idempotency` | off | Compile opt-in persistent REST retry receipts. |
 | `-Dquery-workbench` | off | Bounded SQLite step and PostgreSQL client-exchange metrics, statement lifecycle timing, route attribution and repeated/slow shape counters. Structural EXPLAIN remains SQLite-only; no SQL/parameter capture. |
 | `-Dcoordinated-admission` | off | Compile memory/durable job admission: `.admission.max_work` shares HTTP/memory-job/durable-batch work capacity and requires `.max_requests`; independent `.max_job_bytes` bounds retained payload/name copy lengths without enabling HTTP admission. No RSS cap; durable claim payloads are not charged to `.max_job_bytes`. |
