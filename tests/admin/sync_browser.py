@@ -1,0 +1,131 @@
+"""Real browser storage, same-origin SDK modules and the running sync fixture."""
+import os
+from pathlib import Path
+
+from test_idempotency import call
+
+
+def check_browser(base, tmp_path, token, admin, rid):
+    from playwright.sync_api import sync_playwright
+
+    dist = Path(os.environ["ZIGBASE_TEST_SYNC_SDK"])
+    profile = tmp_path / "profile"
+    crud = "/api/collections/tasks/records/" + rid
+
+    def start(browser):
+        ctx = browser.launch_persistent_context(str(profile), headless=True)
+        ctx.route(base + "/sdk/*", lambda route: route.fulfill(
+            path=dist / Path(route.request.url).name, content_type="text/javascript"))
+        ctx.route(base + "/app", lambda route: route.fulfill(content_type="text/html", body="<title>Sync</title>"))
+        return ctx
+
+    def page(ctx):
+        tab = ctx.new_page()
+        tab.goto(base + "/app")
+        tab.evaluate("""async ({token, rid}) => {
+          const {createClient} = await import('/sdk/index.js');
+          const {syncCollection} = await import('/sdk/sync.js');
+          window.rid = rid;
+          window.sent = [];
+          window.zb = createClient(location.origin, { fetch: async (url, init) => {
+            if (window.expired && init.method === 'PATCH') return new Response('{}', {status:410});
+            if (window.incomplete && init.method === "GET") return new Response('{"scope":"truncated"}');
+            if (window.offline) throw new TypeError("offline");
+            if (init.method === 'PATCH') {
+              sent.push([init.headers.get("Idempotency-Key"), init.headers.get("X-Sync-Window"),
+                         init.headers.get("X-Sync-Version"), init.body]);
+              const res = await fetch(url, init);
+              if (window.lose) {
+                window.offline = true;
+                throw new TypeError("reply lost");
+              }
+              return res;
+            }
+            return fetch(url, init);
+          }});
+          zb.authStore.save(token, null);
+          window.tasks = syncCollection(zb, 'tasks');
+          window.other = syncCollection(zb.withAccount('elsewhere'), 'tasks');
+          window.denied = async p => { try { await p; return false; } catch { return true; } };
+        }""", {"token": token, "rid": rid})
+        return tab
+
+    with sync_playwright() as pw:
+        ctx = start(pw.chromium)
+        try:
+            a = page(ctx)
+            assert a.evaluate("(async () => (await tasks.sync()).records[0].title)()") == "later"
+            assert a.evaluate("denied(other.read())")
+            # Abort the durable send checkpoint after saving the draft.
+            # The queued edit survives, but no request may have left the tab.
+            assert a.evaluate("""async () => {
+              const put = IDBObjectStore.prototype.put;
+              let writes = 0;
+              IDBObjectStore.prototype.put = function(...args) {
+                const result = put.apply(this, args);
+                if (++writes === 2) this.transaction.abort();
+                return result;
+              };
+              try {
+                return await denied(tasks.update(rid, {title:'queued'})) &&
+                  sent.length === 0 && (await tasks.read()).pending.length === 1;
+              } finally { IDBObjectStore.prototype.put = put; }
+            }""")
+            assert a.evaluate("async () => (await tasks.sync()).records[0].title") == "queued"
+            a.evaluate("window.sent = []")
+            assert a.evaluate("""async () => {
+              window.offline = true;
+              const v = await tasks.update(rid, {title:'offline'});
+              return !v.online && v.pending.length === 1 && v.records[0].title === 'offline';
+            }""")
+            ctx.close()
+            ctx = start(pw.chromium)
+            a = page(ctx)
+            assert a.evaluate("async () => (await tasks.read()).records[0].title") == "offline"
+            assert a.evaluate("async () => { window.lose = true; return (await tasks.sync()).pending.length; }") == 1
+            first = a.evaluate("sent[0]")
+            assert call(base, "GET", crud, token=admin)[1]["title"] == "offline"
+            assert call(base, "PATCH", crud, {"title": "newer"}, admin)[0] == 200
+            ctx.close()
+            ctx = start(pw.chromium)
+            a = page(ctx)
+            assert a.evaluate("async () => (await tasks.sync()).records[0].title") == "newer"
+            assert a.evaluate("sent[0]") == first
+            b = page(ctx)
+            b.evaluate("tasks.read()")
+            assert call(base, "PATCH", crud, {"title": "remote"}, admin)[0] == 200
+            assert a.evaluate("""async () => {
+              const v = await tasks.update(rid, {title:'draft'});
+              window.review = v.conflicts[0];
+              return [review.reason, review.base.title, review.draft.title, review.remote.title];
+            }""") == ["stale", "newer", "draft", "remote"]
+            assert b.evaluate("denied(tasks.update(rid, {title:'obsolete'}))")
+            assert a.evaluate("async () => (await tasks.resolve(review,'reapply')).records[0].title") == "draft"
+            assert a.evaluate("denied(tasks.resolve(review,'discard'))")
+            assert b.evaluate("async () => (await tasks.read()).records[0].title") == "draft"
+            assert b.evaluate("""async () => {
+              window.expired = true;
+              const {conflicts:[c]} = await tasks.update(rid, {title:"uncertain"});
+              window.expired = false;
+              return c.reason === "expired" && await denied(tasks.resolve(c, "reapply"))
+                && (await tasks.resolve(c, "discard")).conflicts.length === 0;
+            }""")
+            assert call(base, "PATCH", crud, {"title": "hidden"}, admin)[0] == 200
+            assert a.evaluate("async () => (await tasks.sync()).records.length") == 0
+            assert b.evaluate("async () => (await tasks.read()).records.length") == 0
+            assert call(base, "PATCH", crud, {"title": "later"}, admin)[0] == 200
+            a.evaluate("tasks.sync()")
+            assert a.evaluate("async () => { window.incomplete = true; return denied(tasks.sync()); }")
+            assert b.evaluate("denied(tasks.read())")
+            a.evaluate("async () => { window.incomplete = false; await tasks.sync(); }")
+            assert a.evaluate("""async () => {
+              const [a, b] = await Promise.allSettled([
+                tasks.update(rid, {title:'first'}), tasks.update(rid, {title:'second'})]);
+              return [a.status, b.status];
+            }""") == ["fulfilled", "rejected"]
+            a.evaluate("tasks.clear()")
+            assert b.evaluate("denied(tasks.read())")
+            assert b.evaluate("denied(tasks.sync())")
+            assert a.evaluate("async () => { zb.authStore.clear(); return denied(tasks.sync()); }")
+        finally:
+            ctx.close()

@@ -367,6 +367,75 @@ filter`title = ${`he said "hi" to O'Brien`}`;
 > **Injection safety.** The closing single quote can only appear escaped, so an interpolated
 > value can never break out of its literal — even `' || 1=1 --` becomes one inert token.
 
+## Offline collection sync (experimental)
+
+Import `@zigbase/client/sync` in a browser when you want a durable working
+copy of a small [enrolled collection](framework.md#collection-sync). You need
+a secure context with IndexedDB, Web Locks and Web Crypto. The base SDK
+doesn't open a database or start background work.
+
+After signing in with an ordinary epoch-based bearer session, open one handle
+per collection. For tenant data, pass `zb.withAccount(accountId)` instead of
+`zb`. The SDK omits cookies so the selected account is explicit.
+
+```ts
+import { syncCollection } from "@zigbase/client/sync";
+
+const tasks = syncCollection(zb, "tasks");
+let view = await tasks.sync();
+const first = view.records[0];
+if (first) {
+  view = await tasks.update(first.id, { title: "Pack" });
+}
+// Render view.records. Mark rows in view.pending as waiting to sync.
+```
+
+**Reconnect with the same call.** Call `tasks.sync()` when the app comes
+online or the user taps Refresh. It reconciles pending work and returns the
+latest view. No polling, service worker or realtime subscription is required.
+Use `await tasks.read()` for a local-only read, including after a reload
+with the same valid credential. Calls return a point-in-time view. Read
+again on focus to pick up another tab's work.
+
+- `update` saves the edit in IndexedDB before attempting delivery. It accepts
+  absolute assignments to enrolled scalar fields. One outstanding edit per
+  record is allowed. A storage failure rejects the call. Use `read()` to
+  inspect pending work before retrying an uncertain edit.
+- A network interruption returns the working copy with `online: false`
+  when one is available. `pending` lists IDs with local edits. A first pull
+  needs a connection. Confirmed writes await a fresh snapshot. If the server
+  denies access or the snapshot is incomplete, hide the affected view until
+  a successful sync. A missing row loses its local draft.
+- `conflicts` contains the original `base`, local `draft` and current
+  `remote`. The visible record is the remote one. Show all three for review.
+  A changed version is a conflict even if the values match again.
+
+```ts
+const conflict = view.conflicts[0];
+if (conflict?.reason === "stale") {
+  // Only after the user chooses to reapply their changes:
+  view = await tasks.resolve(conflict, "reapply");
+}
+// To forget a draft instead, call tasks.resolve(conflict, "discard").
+```
+
+Reapply creates a new operation against the reviewed remote version. If that
+version changed in another tab, read again before deciding. An expired window,
+changed scope or rejection requires manual review. Discarding removes the
+local draft only. It cannot undo a server write. Never infer authorship from
+matching field values. The SDK retries the same request up to twice per
+attempt and leaves further retries to `sync()`.
+
+**Local retention is opt-in.** Browser storage contains records and drafts
+in plaintext. Code on the same origin can access them. Offline access may
+continue until token expiry or the next server check, and the browser may
+evict data. Use ordinary online CRUD for data requiring immediate revocation.
+On token replacement, reopen the handle and sync online. When leaving an
+account or signing out, reconcile pending edits first, then await
+`tasks.clear()` to erase the partition, including any remaining drafts.
+Clear closes existing handles for that partition. Clearing the auth store
+alone suspends the handle but does not erase IndexedDB.
+
 ## Search & vector
 
 *Requires ZigBase >= 0.9.0.*

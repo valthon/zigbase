@@ -25,6 +25,23 @@ generated clients. **Requires ZigBase >= 0.9.0 for the new surfaces; senders and
 `__features` signal require >= 0.10.0.** See the [TypeScript SDK docs](../../docs/typescript-sdk.md)
 for the full write-up.
 
+## Offline sync (experimental)
+
+For enrolled collections, import `syncCollection` from `@zigbase/client/sync`
+after signing in. Browser storage and retries are opt-in.
+
+```ts
+import { syncCollection } from "@zigbase/client/sync";
+
+const tasks = syncCollection(zb, "tasks");
+const { records } = await tasks.sync();
+if (records[0]) await tasks.update(records[0].id, { title: "Pack" });
+```
+
+Call `tasks.sync()` again on reconnect. See the
+[offline guide](../../docs/typescript-sdk.md#offline-collection-sync-experimental)
+for pending edits, conflict resolution and local retention.
+
 ## Quick start
 
 ```ts

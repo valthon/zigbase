@@ -352,8 +352,13 @@ jobs:
           mise exec python@3.13 -- python -c 'import os, psycopg; c = psycopg.connect(os.environ["ZIGBASE_PG_TEST_URL"], autocommit=True); c.execute("CREATE DATABASE zbresttest"); c.close()'
           mise exec zig@0.17.1 -- zig build rest-idempotency-fixture -Dpostgres=true -Drest-idempotency=true -Ddurable-realtime=true --prefix zig-out/rest-pg
           ZIGBASE_TEST_REST_IDEMPOTENCY_BINARY="$GITHUB_WORKSPACE/zig-out/rest-pg/bin/rest-idempotency-fixture" mise exec python@3.13 -- python -m pytest tests/admin/test_rest_idempotency.py -q
-      - name: Sync snapshots, retries and concurrent authorization
+      - name: Sync browser recovery, snapshots, retries and concurrent authorization
         run: |
+          mise install node@24
+          (cd clients/typescript && mise exec node@24 -- npm ci && mise exec node@24 -- npm run build)
+          mise exec python@3.13 -- python -m pip install --quiet playwright
+          mise exec python@3.13 -- python -m playwright install --with-deps chromium
+          export ZIGBASE_TEST_SYNC_SDK="$GITHUB_WORKSPACE/clients/typescript/dist"
           mise exec zig@0.17.1 -- zig build sync-fixture -Dsync=true -Dpostgres=true -Ddurable-realtime=true
           export ZIGBASE_TEST_SYNC_BINARY="$GITHUB_WORKSPACE/zig-out/bin/sync-fixture"
           mise exec python@3.13 -- python - <<'PYTHON'

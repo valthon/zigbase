@@ -82,6 +82,9 @@ def exercise(base, url, tmp_path):
     assert send("second") == (200, {"outcome": "stale", "replayed": False})
     assert send("second") == (200, {"outcome": "stale", "replayed": True})
     assert call(base, "GET", path, token=token)[1]["rows"][0]["record"]["title"] == "later"
+    if os.environ.get("ZIGBASE_TEST_SYNC_SDK"):
+        from sync_browser import check_browser
+        check_browser(base, tmp_path, token, admin, rid)
     check_accounts(base, url, tmp_path, token, user["id"])
     if url:
         import psycopg

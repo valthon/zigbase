@@ -1920,7 +1920,7 @@ you. An empty ledger does not prevent migration.
 The experimental `-Dsync=true` flag compiles enrollment checks and transactional
 record revisions and retry receipts. Startup validates enrolled collections after provisioning and
 installs revision tracking on SQLite and PostgreSQL. Existing APIs keep their
-usual rules. The sync HTTP API is experimental. Client reconciliation is still in development.
+usual rules. The sync HTTP API is experimental. The [TypeScript browser SDK](typescript-sdk.md#offline-collection-sync-experimental) handles local edits and reconciliation.
 
 For an existing `tasks` collection with a writable text field named `title`, add this
 to the application configuration (using `zb` for the ZigBase import).
