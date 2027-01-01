@@ -5057,7 +5057,7 @@ fn bootApp(
         // this converges every collection, including those created through the collections API.
         try collections_mod.ensureAllUniqueScopes(allocator, io, w);
         if (comptime build_options.sync) {
-            if (opts.sync) |enrollment| try @import("sync.zig").initialize(allocator, w, enrollment, opts.tenancy.enabled);
+            if (opts.sync) |enrollment| try @import("sync.zig").initialize(allocator, io, w, enrollment, opts.tenancy.enabled);
         }
         // Fail-closed for RUNTIME-created encrypted fields (Theme B1, gap #102). The
         // comptime guard above only sees the `.collections` literal; a collection whose

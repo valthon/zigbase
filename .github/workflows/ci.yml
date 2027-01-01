@@ -330,7 +330,9 @@ jobs:
       - name: Unit + PostgreSQL driver tests (-Dpostgres=true -Dvector=true)
         run: mise exec zig@0.17.1 -- zig build test --summary all -Dpostgres=true -Dvector=true -Dquery-workbench=true -Ddurable-realtime=true -Drest-idempotency=true
       - name: Collection sync revisions on SQLite and PostgreSQL
-        run: mise exec zig@0.17.1 -- zig build test-sync -Dsync=true -Dpostgres=true
+        run: |
+          mise exec zig@0.17.1 -- zig build test-sync -Dsync=true -Dpostgres=true
+          mise exec zig@0.17.1 -- zig build test-sync -Dsync=true -Dpostgres=true -Ddurable-realtime=true
       - name: PostgreSQL workbench paired gating and live HTTP
         run: |
           mise exec zig@0.17.1 -- zig build query-workbench-fixture -Dpostgres=true --prefix zig-out/workbench-off

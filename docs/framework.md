@@ -1918,9 +1918,9 @@ you. An empty ledger does not prevent migration.
 ### Collection sync preflight
 
 The experimental `-Dsync=true` flag compiles enrollment checks and transactional
-record revisions. Startup validates enrolled collections after provisioning and
+record revisions and retry receipts. Startup validates enrolled collections after provisioning and
 installs revision tracking on SQLite and PostgreSQL. Existing APIs keep their
-usual rules. There are no sync endpoints, sync receipts or client APIs yet.
+usual rules. There are no sync endpoints or client APIs yet.
 
 For an existing `tasks` collection with a writable text field named `title`, add this
 to the application configuration (using `zb` for the ZigBase import).
@@ -1934,7 +1934,7 @@ to the application configuration (using `zb` for the ZigBase import).
 ```
 
 Declare 1–64 distinct base collections, each with explicit scalar writable fields.
-The planned receipt capacity (1–1,000,000 entries) and retention (1–31,536,000 seconds)
+The receipt capacity (1–1,000,000 entries) and retention (1–31,536,000 seconds)
 are required. Setting the flag alone enrolls nothing. Applications with record hooks,
 system collections, TTL, dynamic abilities, hidden fields, encrypted fields or files
 are ineligible. Tenant ownership requires tenancy and the ownership field is read-only.
@@ -1946,6 +1946,26 @@ request method, active tenant ID and role on tenant-owned collections, and writa
 request data on update. Relationship traversal, membership lists and arbitrary auth
 fields fail preflight. These checks classify dependencies only. They grant no access.
 Restart to recheck edits made after boot.
+
+#### Sync retry receipts
+
+Enrolled applications share the idempotency ledger with a private sync namespace.
+Set `.max_entries_per_principal` to cap receipts across a principal’s accounts
+and collections. It defaults to the smaller of 128 and `.max_entries`. All
+writers must agree on limits. At capacity, new operations fail without evicting
+live receipts. Ordinary REST requests retain their existing behavior.
+
+The internal engine checks current access on every attempt. A retry must use
+the same actor, account, collection, record, mutation ID, base revision, window
+and exact request bytes. A committed or stale acknowledgement contains no row
+data. A stale operation needs a fresh read and a new mutation ID. A successful
+write, revision change, optional durable invalidation and receipt commit together.
+
+The private `_sync_receipt_state` table stores a deployment key and time floor.
+Protect it with the database backups. Windows bind the schema generation and
+retention setting. Expired windows cannot replay a receipt. The floor prevents
+clock rollback from reviving pruned operations, but cannot measure elapsed time
+while the server is offline. Keep database clocks synchronized.
 
 #### Revision storage and migrations
 
@@ -1980,8 +2000,10 @@ fn detachTasks(m: *zb.Migrator) !void {
 ```
 
 Use the same migration before custom table replacement or after restoring a
-database. For a restore, use a fresh migration ID that the restored database has
-never applied. Keep enrollment enabled to backfill fresh revisions at the next
+database. For a restore, also call `try m.rotateSyncWindows();` once in the
+transaction before restarting traffic. This invalidates outstanding windows
+and preserves the receipt ledger and time floor. Use a fresh migration ID
+that the restored database has never applied. Keep enrollment enabled to backfill fresh revisions at the next
 startup. Detachment requires an active transaction and verified tracking objects.
 If a trigger is missing or modified, startup refuses enrollment. Restore a known
 good schema before detaching. Missing rows with intact objects can be repaired

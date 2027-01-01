@@ -13,6 +13,7 @@ pub const Config = struct {
     collections: []const Enrollment,
     max_entries: u32,
     retention_seconds: u32,
+    max_entries_per_principal: ?u32 = null,
 };
 
 pub fn resolve(comptime cfg: anytype) if (enabled) ?Config else void {
@@ -22,6 +23,9 @@ pub fn resolve(comptime cfg: anytype) if (enabled) ?Config else void {
     const config: Config = cfg.sync;
     if (config.max_entries == 0 or config.max_entries > 1_000_000 or config.retention_seconds == 0 or config.retention_seconds > 31_536_000)
         @compileError("sync requires positive receipt capacity and retention within ledger limits");
+    if (config.max_entries_per_principal) |cap| {
+        if (cap == 0 or cap > config.max_entries) @compileError("sync principal limit must be within total capacity");
+    }
     if (config.collections.len == 0 or config.collections.len > 64) @compileError("sync requires 1..64 collections");
     @setEvalBranchQuota(2_000_000);
     for (config.collections, 0..) |entry, i| {
@@ -114,7 +118,7 @@ fn checkCollection(allocator: std.mem.Allocator, col: schema.Collection, entry: 
 }
 
 /// Returns the validated live definition, owned by the caller.
-fn checkLive(allocator: std.mem.Allocator, conn: *@import("db.zig").Db, entry: Enrollment, tenancy: bool) !schema.Collection {
+pub fn checkLive(allocator: std.mem.Allocator, conn: *@import("db.zig").Db, entry: Enrollment, tenancy: bool) !schema.Collection {
     const col = try @import("collections.zig").getByName(allocator, conn, entry.name) orelse return error.SyncUnknownCollection;
     errdefer col.deinit(allocator);
     try checkCollection(allocator, col, entry, tenancy);
@@ -122,7 +126,7 @@ fn checkLive(allocator: std.mem.Allocator, conn: *@import("db.zig").Db, entry: E
 }
 
 /// Validate and install the entire allowlist atomically after provisioning.
-pub fn initialize(allocator: std.mem.Allocator, w: *@import("db.zig").Db, config: Config, tenancy: bool) !void {
+pub fn initialize(allocator: std.mem.Allocator, io: std.Io, w: *@import("db.zig").Db, config: Config, tenancy: bool) !void {
     try w.beginImmediate();
     errdefer w.rollback() catch |err| std.log.err("sync startup rollback failed ({s})", .{@errorName(err)});
     try @import("collection_rename_indexes.zig").rejectTemporaryRelations(w);
@@ -138,6 +142,7 @@ pub fn initialize(allocator: std.mem.Allocator, w: *@import("db.zig").Db, config
         defer col.deinit(allocator);
         try @import("sync_revisions.zig").ensure(allocator, w, col);
     }
+    try @import("sync_receipts.zig").initialize(io, w);
     try w.commit();
 }
 

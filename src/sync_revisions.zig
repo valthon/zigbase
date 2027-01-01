@@ -250,11 +250,11 @@ fn checkDrift(w: *db.Db, o: Objects, col: schema.Collection) !void {
     const sync = @import("sync.zig");
     const a = std.testing.allocator;
     try o.exec("UPDATE {s} SET revision='xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' WHERE id='t';", .{o.side});
-    try std.testing.expectError(error.Conflict, sync.initialize(a, w, test_config, false));
+    try std.testing.expectError(error.Conflict, sync.initialize(a, std.testing.io, w, test_config, false));
     try std.testing.expectError(error.Conflict, read(a, w, col, "t"));
     // A hole must never become a fresh implicit enrollment, even on restart.
     try o.exec("DELETE FROM {s} WHERE id='t';", .{o.side});
-    try std.testing.expectError(error.Conflict, sync.initialize(a, w, test_config, false));
+    try std.testing.expectError(error.Conflict, sync.initialize(a, std.testing.io, w, test_config, false));
     try std.testing.expect(!w.inTransaction());
     try std.testing.expect(try read(a, w, col, "t") == null);
     try w.exec("UPDATE tasks SET title=title;");
@@ -273,7 +273,7 @@ fn checkDrift(w: *db.Db, o: Objects, col: schema.Collection) !void {
         try o.exec("DROP TRIGGER {s};", .{try ddl.quoteComposite(o.a, "{s}_au", .{o.name})});
         try o.exec("CREATE TRIGGER {s} AFTER UPDATE ON tasks BEGIN SELECT 1; END;", .{try ddl.quoteComposite(o.a, "{s}_au", .{o.name})});
     }
-    try std.testing.expectError(error.Conflict, sync.initialize(a, w, test_config, false));
+    try std.testing.expectError(error.Conflict, sync.initialize(a, std.testing.io, w, test_config, false));
     try std.testing.expectError(error.Conflict, @import("collections.zig").deleteByName(a, w, "tasks"));
     try std.testing.expectEqual(first, (try read(a, w, col, "t")).?);
     if (o.pg) {
@@ -282,7 +282,7 @@ fn checkDrift(w: *db.Db, o: Objects, col: schema.Collection) !void {
         try o.exec("DROP TRIGGER {s};", .{try ddl.quoteComposite(o.a, "{s}_au", .{o.name})});
         try o.exec("CREATE TRIGGER {s};", .{try o.sqliteTrigger(true)});
     }
-    try sync.initialize(a, w, test_config, false);
+    try sync.initialize(a, std.testing.io, w, test_config, false);
 }
 
 fn checkMigration(w: *db.Db, o: Objects, col: schema.Collection) !void {
@@ -303,7 +303,7 @@ fn checkMigration(w: *db.Db, o: Objects, col: schema.Collection) !void {
     try std.testing.expectEqual(before, (try read(a, w, col, "t")).?);
     try provision.runMigrations(a, std.testing.io, w, &.{.{ .id = "sync-detach", .up = Step.remove }});
     try std.testing.expect(!try o.present());
-    try @import("sync.zig").initialize(a, w, test_config, false);
+    try @import("sync.zig").initialize(a, std.testing.io, w, test_config, false);
     try std.testing.expect(!std.mem.eql(u8, &before, &(try read(a, w, col, "t")).?));
 }
 
@@ -321,7 +321,7 @@ fn checkCascade(w: *db.Db) !void {
     defer child.deinit(a);
     var items_config = test_config;
     items_config.collections = &.{.{ .name = "items", .writable = &.{"title"} }};
-    try @import("sync.zig").initialize(a, w, items_config, false);
+    try @import("sync.zig").initialize(a, std.testing.io, w, items_config, false);
     try w.exec("INSERT INTO owners(id) VALUES('a'),('b'); INSERT INTO items(id,title,owner,other) VALUES('t','A','a','b');");
     const first = (try read(a, w, child, "t")).?;
     try w.exec("DELETE FROM owners WHERE id='b';");
@@ -332,7 +332,7 @@ fn checkCascade(w: *db.Db) !void {
         try w.exec("INSERT INTO items(id,title) VALUES('t','same'); INSERT OR REPLACE INTO items(id,title) VALUES('z','same');");
         try std.testing.expect(try read(a, w, child, "t") == null);
     }
-    try @import("sync.zig").initialize(a, w, items_config, false);
+    try @import("sync.zig").initialize(a, std.testing.io, w, items_config, false);
 }
 
 fn exercise(w: *db.Db, peer: *db.Db) !void {
@@ -346,7 +346,7 @@ fn exercise(w: *db.Db, peer: *db.Db) !void {
     const insert = "INSERT INTO tasks(id,title) VALUES('t','A');";
     try w.exec(insert);
     const bad = sync.Config{ .collections = &.{ test_config.collections[0], .{ .name = "missing", .writable = &.{"title"} } }, .max_entries = 10, .retention_seconds = 60 };
-    try std.testing.expectError(error.SyncUnknownCollection, sync.initialize(a, w, bad, false));
+    try std.testing.expectError(error.SyncUnknownCollection, sync.initialize(a, std.testing.io, w, bad, false));
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const o = try Objects.init(&arena, w, col);
@@ -361,9 +361,9 @@ fn exercise(w: *db.Db, peer: *db.Db) !void {
     const backfilled = (try read(a, w, col, "t")).?;
     try peer.exec("UPDATE tasks SET title='A';");
     try std.testing.expect(!std.mem.eql(u8, &backfilled, &(try read(a, w, col, "t")).?));
-    try sync.initialize(a, peer, test_config, false);
+    try sync.initialize(a, std.testing.io, peer, test_config, false);
     const original = (try read(a, w, col, "t")).?;
-    try sync.initialize(a, w, test_config, false);
+    try sync.initialize(a, std.testing.io, w, test_config, false);
     try std.testing.expectEqual(original, (try read(a, w, col, "t")).?);
     try w.begin();
     try w.exec("UPDATE tasks SET title=title;");
@@ -413,7 +413,7 @@ fn reopen(w: *db.Db, fresh: *db.Db) !void {
     const before = (try read(a, w, col, "t")).?;
     var config = test_config;
     config.collections = &.{.{ .name = "items", .writable = &.{"title"} }};
-    try @import("sync.zig").initialize(a, fresh, config, false);
+    try @import("sync.zig").initialize(a, std.testing.io, fresh, config, false);
     try std.testing.expectEqual(before, (try read(a, fresh, col, "t")).?);
 }
 
@@ -432,7 +432,7 @@ test "SQLite revision lifecycle" {
     try w.exec("PRAGMA journal_mode=WAL;");
     try peer.exec("PRAGMA busy_timeout=0;");
     try w.exec("PRAGMA foreign_keys=OFF;");
-    try std.testing.expectError(error.SyncForeignKeysRequired, @import("sync.zig").initialize(a, &w, test_config, false));
+    try std.testing.expectError(error.SyncForeignKeysRequired, @import("sync.zig").initialize(a, std.testing.io, &w, test_config, false));
     try w.exec("PRAGMA foreign_keys=ON;");
     try exercise(&w, &peer);
     var fresh = try db.Db.open(path);

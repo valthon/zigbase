@@ -83,6 +83,12 @@ pub const Migrator = struct {
         };
     }
 
+    /// Invalidate issued sync windows after restoring a database backup.
+    pub fn rotateSyncWindows(self: *Migrator) !void {
+        if (!@import("build_options").sync) @compileError("rotateSyncWindows requires -Dsync=true");
+        try @import("sync_receipts.zig").rotate(self.io, self.db);
+    }
+
     /// Remove verified revision objects before an offline table replacement
     /// or unenrollment. A still-enrolled collection is backfilled at startup.
     pub fn detachSyncRevisions(self: *Migrator, name: []const u8) !void {
