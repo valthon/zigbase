@@ -235,7 +235,7 @@ fn checkPersistedRules(d: *@import("db.zig").Db) !void {
     try std.testing.expectError(error.SyncUnsupportedRule, checkLive(a, d, task, false));
 }
 
-test "sync enrollment validates provisioned collections without registering a sync API" {
+test "sync enrollment requires authentication on provisioned collections" {
     if (comptime !enabled) return error.SkipZigTest;
     const TestApp = @import("framework.zig").App(.{
         .sync = Config{ .collections = &.{task}, .max_entries = 20, .retention_seconds = 60 },
@@ -244,5 +244,5 @@ test "sync enrollment validates provisioned collections without registering a sy
     var t = try @import("testing.zig").start(TestApp, .{});
     defer t.deinit();
     const response = try t.request(.GET, "/api/sync/v1/collections/tasks", .{});
-    try std.testing.expectEqual(@as(u16, 404), response.status);
+    try std.testing.expectEqual(@as(u16, 401), response.status);
 }

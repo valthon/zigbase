@@ -49,6 +49,7 @@ pub fn handle(ctx: *http.RequestCtx) !http.Response {
             .queryWorkbench = build_options.query_workbench,
             .realtimeBackfill = build_options.realtime_backfill,
             .durableRealtime = build_options.durable_realtime,
+            .sync = build_options.sync and app.sync_handler != null and app.session_store == .epoch,
             .s3 = build_options.s3,
             .senders = g.senders,
             .tenancy = g.tenancy,

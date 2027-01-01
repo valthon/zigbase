@@ -1825,6 +1825,7 @@ pub fn App(comptime cfg: anytype) type {
             .admission_config = admission_config,
             .realtime_max_connections = realtime_max_connections,
             .sync = @import("sync.zig").resolve(cfg),
+            .sync_handler = if (build_options.sync) @import("sync_http.zig").resolve(cfg) else {},
             .rest_idempotency = @import("rest_idempotency.zig").resolve(cfg),
             .query_workbench = @import("query_workbench.zig").resolve(cfg),
         };
@@ -1960,6 +1961,7 @@ fn analyticsRollupRun(ctx: *ctx_mod.Ctx, ev: *events.JobEvent) anyerror!void {
 /// and the warm-reader-pool cap.
 pub const ServeOpts = struct {
     sync: if (build_options.sync) ?@import("sync.zig").Config else void = if (build_options.sync) null else {},
+    sync_handler: if (build_options.sync) ?*const fn (*@import("http.zig").RequestCtx) anyerror!@import("http.zig").Response else void = if (build_options.sync) null else {},
     rest_idempotency: if (build_options.rest_idempotency) ?*const fn (*@import("http.zig").RequestCtx) anyerror!@import("http.zig").Response else void = if (build_options.rest_idempotency) null else {},
     query_workbench: @import("query_workbench.zig").Limits = .{},
     admission_config: ?@import("admission.zig").Config = null,
@@ -5252,6 +5254,7 @@ fn bootApp(
     }
     holder.app = app_mod.App{
         .thumbnail_cache_epoch = thumbnail_cache_epoch,
+        .sync_handler = opts.sync_handler,
         .rest_idempotency = opts.rest_idempotency,
         .query_workbench = if (comptime build_options.query_workbench) holder.query_workbench else {},
         .admission = if (comptime opts.admission_config != null) &holder.admission_state else null,

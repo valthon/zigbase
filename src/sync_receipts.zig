@@ -100,6 +100,40 @@ pub const Scope = struct {
     }
 };
 
+/// Stable for unchanged rows, including across pulls with different windows.
+/// Bind the opaque random revision to this deployment, scope and record.
+pub const Versions = struct {
+    const Mac = std.crypto.auth.hmac.sha2.HmacSha256;
+    key: [32]u8,
+    scope: [64]u8,
+    generation_id: i64,
+
+    pub fn init(w: *db.Db, scope: Scope, retention: u32) !Versions {
+        const gen = try generation.read(w);
+        const stored = try state(w, false);
+        var key: [32]u8 = undefined;
+        Mac.create(&key, "zigbase-sync-version-v1", &stored.key);
+        var partition: [32]u8 = undefined;
+        Mac.create(&partition, &try scope.binding(gen, retention), &key);
+        return .{ .key = key, .scope = std.fmt.bytesToHex(partition, .lower), .generation_id = gen };
+    }
+
+    pub fn encode(self: Versions, id: []const u8, revision: [32]u8) [96]u8 {
+        var input: [64]u8 = undefined;
+        ledger.hashParts(&input, &.{ "row", &self.scope, id, &revision });
+        var tag: [32]u8 = undefined;
+        Mac.create(&tag, &input, &self.key);
+        return revision ++ std.fmt.bytesToHex(tag, .lower);
+    }
+
+    pub fn decode(self: Versions, id: []const u8, token: []const u8) ![32]u8 {
+        if (token.len != 96) return error.InvalidWindow;
+        const revision = token[0..32].*;
+        if (!@import("crypto.zig").timingSafeEql(token, &self.encode(id, revision))) return error.InvalidWindow;
+        return revision;
+    }
+};
+
 pub const Operation = struct {
     scope: Scope,
     record_id: []const u8,

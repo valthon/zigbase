@@ -144,13 +144,13 @@ jobs:
         run: mise exec zig@0.17.1 -- zig build check-scheduler-contracts check-memory-job-contracts -Dcpu=baseline
       - name: Admission and realtime compile contracts
         run: mise exec zig@0.17.1 -- zig build check-admission-contracts check-realtime-cap-contracts
-      - name: Collection sync enrollment contracts and SQLite revisions
+      - name: Collection sync contracts and SQLite tests
         run: |
           mise exec zig@0.17.1 -- zig build check-sync-contracts
           mise exec zig@0.17.1 -- zig build check-sync-contracts test-sync sync-fixture -Dsync=true
           nm --defined-only zig-out/bin/zigbase > "$RUNNER_TEMP/sync-off"
           nm --defined-only zig-out/bin/sync-fixture > "$RUNNER_TEMP/sync-on"
-          if grep -F 'sync_revisions.' "$RUNNER_TEMP/sync-off"; then exit 1; fi
+          if grep -E 'sync_(revisions|receipts|http)\.' "$RUNNER_TEMP/sync-off"; then exit 1; fi
           grep -F 'sync_revisions.Objects.install' "$RUNNER_TEMP/sync-on"
       - name: Disabled agent CLI rejects discovery and diagnostics
         run: mise exec python@3.13 -- python scripts/check-disabled-agent-cli.py zig-out-devtools-off/bin/zigbase
@@ -329,7 +329,7 @@ jobs:
         run: scripts/zig-fetch.sh
       - name: Unit + PostgreSQL driver tests (-Dpostgres=true -Dvector=true)
         run: mise exec zig@0.17.1 -- zig build test --summary all -Dpostgres=true -Dvector=true -Dquery-workbench=true -Ddurable-realtime=true -Drest-idempotency=true
-      - name: Collection sync revisions on SQLite and PostgreSQL
+      - name: Collection sync engine on SQLite and PostgreSQL
         run: |
           mise exec zig@0.17.1 -- zig build test-sync -Dsync=true -Dpostgres=true
           mise exec zig@0.17.1 -- zig build test-sync -Dsync=true -Dpostgres=true -Ddurable-realtime=true
@@ -352,6 +352,19 @@ jobs:
           mise exec python@3.13 -- python -c 'import os, psycopg; c = psycopg.connect(os.environ["ZIGBASE_PG_TEST_URL"], autocommit=True); c.execute("CREATE DATABASE zbresttest"); c.close()'
           mise exec zig@0.17.1 -- zig build rest-idempotency-fixture -Dpostgres=true -Drest-idempotency=true -Ddurable-realtime=true --prefix zig-out/rest-pg
           ZIGBASE_TEST_REST_IDEMPOTENCY_BINARY="$GITHUB_WORKSPACE/zig-out/rest-pg/bin/rest-idempotency-fixture" mise exec python@3.13 -- python -m pytest tests/admin/test_rest_idempotency.py -q
+      - name: Sync snapshots, retries and concurrent authorization
+        run: |
+          mise exec zig@0.17.1 -- zig build sync-fixture -Dsync=true -Dpostgres=true -Ddurable-realtime=true
+          export ZIGBASE_TEST_SYNC_BINARY="$GITHUB_WORKSPACE/zig-out/bin/sync-fixture"
+          mise exec python@3.13 -- python - <<'PYTHON'
+          import os, psycopg, pytest
+          from urllib.parse import urlsplit
+          url = os.environ["ZIGBASE_PG_TEST_URL"]
+          with psycopg.connect(url, autocommit=True) as conn:
+              conn.execute("CREATE DATABASE zbsynctest")
+          os.environ["ZIGBASE_SYNC_PG_TEST_URL"] = urlsplit(url)._replace(path="/zbsynctest").geturl()
+          raise SystemExit(pytest.main(["tests/admin/test_sync_http.py", "-q"]))
+          PYTHON
       - name: Rails PostgreSQL row-source integration
         run: |
           mise exec python@3.13 -- python -m pip install --quiet pytest -r tools/rails/requirements-postgres.txt

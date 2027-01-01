@@ -1915,12 +1915,12 @@ expiry against trusted server time, and explicitly delete only verified-expired
 receipts before retrying the copy. The copier never expires or deletes them for
 you. An empty ledger does not prevent migration.
 
-### Collection sync preflight
+### Collection sync
 
 The experimental `-Dsync=true` flag compiles enrollment checks and transactional
 record revisions and retry receipts. Startup validates enrolled collections after provisioning and
 installs revision tracking on SQLite and PostgreSQL. Existing APIs keep their
-usual rules. There are no sync endpoints or client APIs yet.
+usual rules. The sync HTTP API is experimental. Client reconciliation is still in development.
 
 For an existing `tasks` collection with a writable text field named `title`, add this
 to the application configuration (using `zb` for the ZigBase import).
@@ -1946,6 +1946,51 @@ request method, active tenant ID and role on tenant-owned collections, and writa
 request data on update. Relationship traversal, membership lists and arbitrary auth
 fields fail preflight. These checks classify dependencies only. They grant no access.
 Restart to recheck edits made after boot.
+
+#### Sync HTTP v1
+
+Check `capabilities.sync` in `GET /api/meta`. Use an ordinary user’s bearer
+token with epoch-based sessions. Superusers, cookie-only auth and table-backed
+sessions are unsupported. For tenant collections send `X-Account-Id` for one
+active membership. The normal signed active-account cookie is also recognized.
+Use HTTPS and keep snapshots, tokens and pending edits private.
+
+`GET /api/sync/v1/collections/tasks` returns a complete JSON snapshot with
+`scope`, `generation`, `window` and `rows`. Each row contains `id`, `version`
+and `record`. Both list and view must allow the row in the same read snapshot.
+Treat scope, window and version as opaque strings. Partition local data by
+origin, user, account, collection and scope. Discard late responses from an old
+scope. A new window alone does not imply a row changed.
+
+No query parameters or paging are supported. A pull checks at most 2,000
+candidates and returns at most 500 visible rows, 64 KiB per encoded row and
+1 MiB total. The candidate budget covers the whole collection, including
+other tenants. Four concurrent pulls per app configuration are allowed. A
+five-second budget is checked between rows and before commit. PostgreSQL also
+limits individual statements to five seconds. A failed pull never replaces
+a snapshot. Suspend access if current authorization cannot be confirmed.
+
+Send `PATCH /api/sync/v1/collections/tasks/records/{id}` with these headers.
+
+| Header | Value |
+| --- | --- |
+| `Content-Type` | `application/json` |
+| `Idempotency-Key` | Unique mutation ID of 1–128 bytes |
+| `X-Sync-Scope` | Snapshot scope |
+| `X-Sync-Window` | Snapshot window |
+| `X-Sync-Version` | Target row version |
+
+The body is a nonempty JSON object up to 64 KiB, such as `{"title":"Pack"}`.
+Only absolute scalar assignments to enrolled fields are supported. Duplicate
+keys, operators, queries, create and delete are unsupported. List and view use
+GET context. Update uses PATCH with the original data, before and after writing.
+
+HTTP 200 returns `outcome` (`committed` or `stale`) and `replayed` (boolean).
+Refresh after either outcome. On a timeout or 503 retry the identical request.
+A 409 signals a conflict. A 410 signals an invalid or expired window, scope or
+version. Reconcile any uncertain outcome before issuing another mutation.
+A 401 or 404 requires fresh authorization or visibility checks. Hide unavailable
+rows and drafts. A 413 means the operation exceeded its budget.
 
 #### Sync retry receipts
 
