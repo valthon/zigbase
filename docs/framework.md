@@ -176,6 +176,7 @@ error.**
 | `pools` | Footprint levers: reader pool, scheduler workers (`.jobs`), lazy memory-job/submit workers (`.memory_jobs`), thread stack size, SQLite page cache. | always — these are levers on core connection/thread machinery, not an optional subsystem. |
 | `resource_profile` | Optional `.minimal`, `.balanced`, or `.throughput` defaults for existing pool levers; explicit `.pools` fields win. | data-only — selects constants, never enables a subsystem. |
 | `admission` | Optional positive `u32` `.max_requests` rejects excess synchronous HTTP work with 503. Optional positive `u32` `.max_work` shares capacity with outstanding memory jobs/`app.submit` and requires `.max_requests`. Optional positive `usize` `.max_job_bytes` independently bounds retained payload/name copies, without requiring HTTP admission. At least `.max_requests` or `.max_job_bytes` is required; both job budgets require `-Dcoordinated-admission=true`. | HTTP checks compile out without `.max_requests`; all state/diagnostics excluded when `.admission` is omitted; job accounting excluded without its build flag; one null app pointer remains. |
+| `sync` | [Collection sync preflight](#collection-sync-preflight) for explicitly enrolled collections. Requires `-Dsync=true`. | excluded by default |
 | `rest_idempotency` | Explicit collection allowlist and receipt limits for [authenticated REST retries](#rest-record-idempotency). Requires `-Drest-idempotency=true`. | excluded when disabled; keyed requests are refused when unavailable. |
 | `query_workbench` | Optional `.{ .max_entries = 64, .slow_ms = 100 }` budgets for the [query workbench](#bounded-query-workbench-opt-in). Requires `-Dquery-workbench=true`. | build-flag gated — no statement fields, TLS, timestamps, state, or endpoints when off. |
 | `pagination` | Enable/disable offset & cursor list paging and pick the cursor token format. | always — core list-response plumbing. |
@@ -1913,6 +1914,37 @@ participating applications, wait out stored retention windows, verify receipt
 expiry against trusted server time, and explicitly delete only verified-expired
 receipts before retrying the copy. The copier never expires or deletes them for
 you. An empty ledger does not prevent migration.
+
+### Collection sync preflight
+
+The experimental `-Dsync=true` flag enables **validation only**. Enrolling a collection
+checks the live schema at application startup after provisioning. It adds no routes,
+revision tables, receipts or background tasks. Existing record APIs keep their usual rules.
+
+For an existing `tasks` collection with a writable text field named `title`, add this
+to the application configuration (using `zb` for the ZigBase import).
+
+```zig
+.sync = zb.SyncConfig{
+    .collections = &.{.{ .name = "tasks", .writable = &.{"title"} }},
+    .max_entries = 4096,
+    .retention_seconds = 3600,
+},
+```
+
+Declare 1–64 distinct base collections, each with explicit scalar writable fields.
+The planned receipt capacity (1–1,000,000 entries) and retention (1–31,536,000 seconds)
+are required. Setting the flag alone enrolls nothing. Applications with record hooks,
+system collections, TTL, dynamic abilities, hidden fields, encrypted fields or files
+are ineligible. Tenant ownership requires tenancy and the ownership field is read-only.
+
+List, view and update rules must be unlocked. The checker accepts `@public` and parses
+expressions with up to 512 tokens including the end marker. It checks both branches
+and list operands. Supported dependencies include local scalar fields, identity,
+request method, active tenant ID and role on tenant-owned collections, and writable
+request data on update. Relationship traversal, membership lists and arbitrary auth
+fields fail preflight. These checks classify dependencies only. They grant no access.
+Restart to recheck edits made after boot.
 
 ### REST record idempotency
 
@@ -6636,6 +6668,7 @@ code to comptime-dead when off, so a build that doesn't need a feature doesn't p
 | `-Dimage-thumbnails` | off | Named PNG/JPEG/WebP derivatives on built-in local storage via a trusted external ImageMagick executable; configure `.files.thumbnails`. Subprocess support, routes and admission state are excluded when off; no image codec is linked. See [thumbnails](thumbnails.md). |
 | `-Dresumable-uploads` | off | Principal-bound network-resume for file fields on existing records. Process-local by default, fully buffered, configurable session/byte/chunk/expiry budgets. SQLite restart persistence requires the additional `-Ddurable-resumable-uploads` flag and `.files.resumable.durable = true`; neither mode provides cross-instance durability. See [resumable uploads](resumable-uploads.md). |
 | `-Ddurable-resumable-uploads` | off | Compile SQLite/local upload persistence; requires `-Dresumable-uploads=true` and `.files.resumable.durable = true` to activate. Single-owner process-restart recovery with atomic completion receipts; still fully buffered, not cross-instance or power-loss durability. See [persistence limits](resumable-uploads.md#sqlite-process-restart-persistence). |
+| `-Dsync` | off | Compile startup checks for collection sync enrollment. |
 | `-Drest-idempotency` | off | Compile opt-in persistent REST retry receipts. |
 | `-Dquery-workbench` | off | Bounded SQLite step and PostgreSQL client-exchange metrics, statement lifecycle timing, route attribution and repeated/slow shape counters. Structural EXPLAIN remains SQLite-only; no SQL/parameter capture. |
 | `-Dcoordinated-admission` | off | Compile memory/durable job admission: `.admission.max_work` shares HTTP/memory-job/durable-batch work capacity and requires `.max_requests`; independent `.max_job_bytes` bounds retained payload/name copy lengths without enabling HTTP admission. No RSS cap; durable claim payloads are not charged to `.max_job_bytes`. |

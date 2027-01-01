@@ -22,6 +22,7 @@ const BuildOptionValues = struct {
     image_thumbnails: bool,
     durable_resumable_uploads: bool,
     query_workbench: bool,
+    sync: bool,
     rest_idempotency: bool,
     coordinated_admission: bool,
     fts5: bool,
@@ -153,6 +154,7 @@ pub fn build(b: *std.Build) void {
     const image_thumbnails = b.option(bool, "image-thumbnails", "Compile ImageMagick thumbnail integration (default: off)") orelse false;
     const durable_resumable_uploads = b.option(bool, "durable-resumable-uploads", "Compile opt-in SQLite upload persistence (requires resumable-uploads)") orelse false;
     if (durable_resumable_uploads and !resumable_uploads) @panic("durable-resumable-uploads requires resumable-uploads=true");
+    const sync = b.option(bool, "sync", "Compile collection sync enrollment checks (default off)") orelse false;
     const rest_idempotency = b.option(bool, "rest-idempotency", "Compile opt-in transactional REST retry receipts") orelse false;
     const query_workbench = b.option(bool, "query-workbench", "Compile bounded SQLite/PostgreSQL query diagnostics (default: off)") orelse false;
     const coordinated_admission = b.option(bool, "coordinated-admission", "Compile shared HTTP and memory-job admission (default: off)") orelse false;
@@ -214,6 +216,7 @@ pub fn build(b: *std.Build) void {
         .image_thumbnails = image_thumbnails,
         .durable_resumable_uploads = durable_resumable_uploads,
         .query_workbench = query_workbench,
+        .sync = sync,
         .rest_idempotency = rest_idempotency,
         .coordinated_admission = coordinated_admission,
         .internal_api = false,
@@ -607,6 +610,12 @@ pub fn build(b: *std.Build) void {
     const workbench_mod = b.createModule(.{ .root_source_file = b.path("fixtures/query-workbench/main.zig"), .target = target, .optimize = optimize, .link_libc = true });
     const cancel_example = b.createModule(.{ .root_source_file = b.path("examples/golfsim/src/idempotent_cancel.zig"), .target = target, .optimize = optimize });
     cancel_example.addImport("zigbase", zigbase_mod);
+    const sync_contract_mod = b.createModule(.{ .root_source_file = b.path("fixtures/sync/invalid.zig"), .target = target, .optimize = optimize });
+    sync_contract_mod.addImport("zigbase", zigbase_mod);
+    const sync_contract = b.addExecutable(.{ .name = "sync-invalid", .root_module = sync_contract_mod });
+    sync_contract.expect_errors = .{ .contains = if (sync) "sync requires positive receipt capacity and retention within ledger limits" else ".sync requires -Dsync=true" };
+    b.step("check-sync-contracts", "Reject disabled or invalid sync enrollment").dependOn(&sync_contract.step);
+
     const rest_idempotency_mod = b.createModule(.{ .root_source_file = b.path("fixtures/rest-idempotency/main.zig"), .target = target, .optimize = optimize, .link_libc = true });
     rest_idempotency_mod.addImport("zigbase", zigbase_mod);
     const rest_idempotency_exe = b.addExecutable(.{ .name = "rest-idempotency-fixture", .root_module = rest_idempotency_mod });
