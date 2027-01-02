@@ -1973,6 +1973,12 @@ five-second budget is checked between rows and before commit. PostgreSQL also
 limits individual statements to five seconds. A failed pull never replaces
 a snapshot. Suspend access if current authorization cannot be confirmed.
 
+Before committing an edit, sync scans the caller's visible snapshot under
+the writer lock and measures the same encoded rows. An oversized row or
+snapshot rolls back with HTTP 413 and leaves the mutation key available.
+Other writers or different visibility rules can still put a reader over
+budget. Reduce the data through ordinary CRUD and pull again to recover.
+
 Send `PATCH /api/sync/v1/collections/tasks/records/{id}` with these headers.
 
 | Header | Value |

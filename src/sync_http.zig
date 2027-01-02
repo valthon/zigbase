@@ -63,13 +63,83 @@ const Identity = struct {
 };
 
 fn visible(a: std.mem.Allocator, conn: *db.Db, col: Collection, id: []const u8, context: Context) !bool {
-    var get = context;
-    get.method = "GET";
-    get.data = null;
+    const get = readContext(context);
     return try policy.authorizes(a, conn, col, .list, id, &get) and try policy.authorizes(a, conn, col, .view, id, &get);
 }
 
+fn readContext(context: Context) Context {
+    var get = context;
+    get.method = "GET";
+    get.data = null;
+    return get;
+}
+
+// A null output measures the same wire representation before accepting an edit.
+fn snapshot(a: std.mem.Allocator, io: std.Io, r: *db.Db, col: Collection, context: Context, versions: receipts.Versions, window: []const u8, deadline: i128, output: ?*std.Io.Writer) !void {
+    const table = try @import("ddl.zig").quoteIdent(a, col.name);
+    // Preserve the collection-wide work ceiling before applying visibility.
+    {
+        var count = try r.prepare(try a.printSentinel("SELECT count(*) FROM (SELECT 1 FROM {s} LIMIT 2001) AS candidates;", .{table}, 0));
+        defer count.finalize();
+        if (!try count.step() or count.columnInt(0) > 2000) return error.TooLarge;
+    }
+    const dialect = db.dbDialect(r);
+    const allow = records.Guard{ .where_sql = dialect.constTrue() };
+    const list = try policy.compilePredicate(a, r, col, .list, &context) orelse allow;
+    const get = try policy.compilePredicate(a, r, col, .view, &context) orelse allow;
+    if (list.joins.len != 0 or get.joins.len != 0) return error.SyncUnsupportedRule;
+    // The PostgreSQL driver buffers the entire result. Bound the number
+    // of records per exchange, within the caller’s transaction.
+    // Resume on the immutable PK so later batches never rescan an offset.
+    const sql = try a.printSentinel("SELECT {s},{s} FROM {s} WHERE ({s}) AND ({s}) AND (? = 0 OR id > ?) ORDER BY id LIMIT 16;", .{
+        try records.columnList(a, col), try revisions.projection(a, r, col), table, list.where_sql, get.where_sql,
+    }, 0);
+    var batch = try r.prepare(try @import("sql/param_sink.zig").renumberZ(a, dialect, sql));
+    defer batch.finalize();
+    const cursor = try records.bindParams(&batch, get.params, try records.bindParams(&batch, list.params, 1));
+
+    const header = try std.json.Stringify.valueAlloc(a, .{ .scope = &versions.scope, .generation = versions.generation_id, .window = window }, .{});
+    if (output) |out| try out.writeAll(header[0 .. header.len - 1]);
+    if (output) |out| try out.writeAll(",\"rows\":[");
+    var bytes = header.len - 1 + ",\"rows\":[".len + "]}".len;
+    // Discard policy, hydration and encoding scratch after each row.
+    // Keep only the bounded wire representation in the response.
+    var scratch = std.heap.FixedBufferAllocator.init(try a.alloc(u8, 1024 * 1024));
+    var last_id: []const u8 = "";
+    var rows: usize = 0;
+    while (true) {
+        const start = rows;
+        try batch.bindInt(cursor, @intCast(start));
+        try batch.bindText(cursor + 1, last_id);
+        while (try batch.step()) {
+            scratch.reset();
+            const temp = scratch.allocator();
+            if (std.Io.Timestamp.now(io, .boot).nanoseconds > deadline) return error.Busy;
+            const id = batch.columnText(0);
+            if (id.len == 0 or id.len > 128) return error.TooLarge;
+            if (rows >= 500) return error.TooLarge;
+            const rev = try revisions.parseRevision(batch.columnText(@intCast(3 + col.fields.len)));
+            const record = try records.rowToObject(temp, &batch, col, null);
+            const version = versions.encode(id, rev);
+            const row = try std.json.Stringify.valueAlloc(temp, .{ .id = id, .version = &version, .record = record }, .{});
+            bytes += row.len + @as(usize, @intFromBool(rows != 0));
+            if (row.len > 65536 or bytes > 1048576) return error.TooLarge;
+            if (output) |out| {
+                if (rows != 0) try out.writeByte(',');
+            }
+            if (output) |out| try out.writeAll(row);
+            rows += 1;
+            if (rows - start == 16) last_id = try a.dupe(u8, id);
+        }
+        if (rows - start < 16) break;
+        batch.reset();
+    }
+    if (output) |out| try out.writeAll("]}");
+    if (std.Io.Timestamp.now(io, .boot).nanoseconds > deadline) return error.Busy;
+}
+
 const Mutation = struct {
+    versions: receipts.Versions,
     ctx: *http.RequestCtx,
     context: Context,
     target: Collection,
@@ -115,6 +185,11 @@ const Mutation = struct {
         // A wait on the target can outlast an otherwise valid bearer token.
         if (s.result == null and db.dbBackend(w) == .postgres) try s.refresh(w, op.scope);
         if (!try visible(a, w, col, op.record_id, s.context) or !try policy.authorizes(a, w, col, .update, op.record_id, &s.context)) return error.NotFound;
+        if (s.result != null) {
+            const io = s.ctx.app.?.io;
+            const deadline = std.Io.Timestamp.now(io, .boot).nanoseconds + 5 * std.time.ns_per_s;
+            try snapshot(a, io, w, col, readContext(s.context), s.versions, op.window, deadline, null);
+        }
     }
 
     fn update(w: *db.Db, raw: *anyopaque, col: Collection, op: receipts.Operation) !void {
@@ -167,62 +242,8 @@ fn Routes(comptime config: sync.Config) type {
             if (policy.decide(col, .list, &identity.context) == .deny_locked) return error.Forbidden;
             const versions = try receipts.Versions.init(&r, identity.scope, config.retention_seconds);
             const window = try Engine.issue(a, app.io, &r, identity.scope);
-            const table = try @import("ddl.zig").quoteIdent(a, col.name);
-            // Preserve the collection-wide work ceiling before applying visibility.
-            {
-                var count = try r.prepare(try a.printSentinel("SELECT count(*) FROM (SELECT 1 FROM {s} LIMIT 2001) AS candidates;", .{table}, 0));
-                defer count.finalize();
-                if (!try count.step() or count.columnInt(0) > 2000) return error.TooLarge;
-            }
-            const dialect = db.dbDialect(&r);
-            const allow = records.Guard{ .where_sql = dialect.constTrue() };
-            const list = try policy.compilePredicate(a, &r, col, .list, &identity.context) orelse allow;
-            const get = try policy.compilePredicate(a, &r, col, .view, &identity.context) orelse allow;
-            if (list.joins.len != 0 or get.joins.len != 0) return error.SyncUnsupportedRule;
-            // The PostgreSQL driver buffers the entire result. Bound the number
-            // of records per exchange, always in the same repeatable snapshot.
-            // Resume on the immutable PK so later batches never rescan an offset.
-            const sql = try a.printSentinel("SELECT {s},{s} FROM {s} WHERE ({s}) AND ({s}) AND (? = 0 OR id > ?) ORDER BY id LIMIT 16;", .{
-                try records.columnList(a, col), try revisions.projection(a, &r, col), table, list.where_sql, get.where_sql,
-            }, 0);
-            var batch = try r.prepare(try @import("sql/param_sink.zig").renumberZ(a, dialect, sql));
-            defer batch.finalize();
-            const cursor = try records.bindParams(&batch, get.params, try records.bindParams(&batch, list.params, 1));
             var out = std.Io.Writer.Allocating.init(a);
-            const header = try std.json.Stringify.valueAlloc(a, .{ .scope = &versions.scope, .generation = versions.generation_id, .window = window }, .{});
-            try out.writer.writeAll(header[0 .. header.len - 1]);
-            try out.writer.writeAll(",\"rows\":[");
-            // Discard policy, hydration and encoding scratch after each row.
-            // Keep only the bounded wire representation in the response.
-            var scratch = std.heap.FixedBufferAllocator.init(try a.alloc(u8, 1024 * 1024));
-            var last_id: []const u8 = "";
-            var rows: usize = 0;
-            while (true) {
-                const start = rows;
-                try batch.bindInt(cursor, @intCast(start));
-                try batch.bindText(cursor + 1, last_id);
-                while (try batch.step()) {
-                    scratch.reset();
-                    const temp = scratch.allocator();
-                    if (std.Io.Timestamp.now(app.io, .boot).nanoseconds > deadline) return error.Busy;
-                    const id = batch.columnText(0);
-                    if (id.len == 0 or id.len > 128) return error.TooLarge;
-                    if (rows >= 500) return error.TooLarge;
-                    const rev = try revisions.parseRevision(batch.columnText(@intCast(3 + col.fields.len)));
-                    const record = try records.rowToObject(temp, &batch, col, null);
-                    const version = versions.encode(id, rev);
-                    const row = try std.json.Stringify.valueAlloc(temp, .{ .id = id, .version = &version, .record = record }, .{});
-                    if (row.len > 65536 or out.written().len + row.len + 3 > 1048576) return error.TooLarge;
-                    if (rows != 0) try out.writer.writeByte(',');
-                    try out.writer.writeAll(row);
-                    rows += 1;
-                    if (rows - start == 16) last_id = try a.dupe(u8, id);
-                }
-                if (rows - start < 16) break;
-                batch.reset();
-            }
-            try out.writer.writeAll("]}");
-            if (std.Io.Timestamp.now(app.io, .boot).nanoseconds > deadline) return error.Busy;
+            try snapshot(a, app.io, &r, col, identity.context, versions, window, deadline, &out.writer);
             try r.commit();
             return .{ .status = 200, .body = out.written() };
         }
@@ -251,7 +272,7 @@ fn Routes(comptime config: sync.Config) type {
             const versions = try receipts.Versions.init(w, identity.scope, config.retention_seconds);
             if (!eq(u8, try required(ctx, "x-sync-scope"), &versions.scope)) return error.InvalidWindow;
             const base = try versions.decode(id, try required(ctx, "x-sync-version"));
-            var mutation = Mutation{ .ctx = ctx, .context = identity.context, .target = col };
+            var mutation = Mutation{ .versions = versions, .ctx = ctx, .context = identity.context, .target = col };
             const result = try Engine.execute(a, app.io, w, col.name, app.tenancy.enabled, .{
                 .scope = identity.scope,
                 .record_id = id,

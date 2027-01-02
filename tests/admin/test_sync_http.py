@@ -88,6 +88,24 @@ def exercise(base, url, tmp_path):
     assert send(**{"X-Sync-Version": "other"})[0] == 410
     assert send(body=b'{"title":"hidden"}')[0] == 404
     assert call(base, "GET", path, token=token)[1]["rows"] == [row]
+    # This fits the input limit, but the encoded row also includes metadata.
+    oversized = json.dumps({"title": "x" * 65500}).encode()
+    assert len(oversized) <= 65536
+    assert send(body=oversized)[0] == 413
+    assert call(base, "GET", path, token=token)[1]["rows"] == [row]
+    # Every row fits separately, but this edit would overflow the full snapshot.
+    fillers = []
+    for _ in range(17):
+        status, filler, _ = call(base, "POST", crud, {"title": "x" * 60000}, admin)
+        assert status == 201
+        fillers.append(filler["id"])
+    before = call(base, "GET", path, token=token)[1]["rows"]
+    assert len(before) == 18
+    assert send(body=json.dumps({"title": "y" * 32000}).encode())[0] == 413
+    assert call(base, "GET", path, token=token)[1]["rows"] == before
+    for fid in fillers:
+        assert call(base, "DELETE", crud + "/" + fid, token=admin)[0] == 204
+    # The rejected mutation must not consume the key or advance the revision.
     assert send() == (200, {"outcome": "committed", "replayed": False})
     assert call(base, "PATCH", crud + "/" + rid, {"title": "later"}, admin)[0] == 200
     assert send() == (200, {"outcome": "committed", "replayed": True})
