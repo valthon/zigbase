@@ -433,7 +433,8 @@ evict data. Use ordinary online CRUD for data requiring immediate revocation.
 On token replacement, reopen the handle and sync online. When leaving an
 account or signing out, reconcile pending edits first, then await
 `tasks.clear()` to erase the partition, including any remaining drafts.
-Clear closes existing handles for that partition. Clearing the auth store
+Use the same signed-in handle that read or synced the data. Clear closes
+that handle and invalidates other handles that observed the partition. Clearing the auth store
 alone suspends the handle but does not erase IndexedDB.
 
 ## Search & vector

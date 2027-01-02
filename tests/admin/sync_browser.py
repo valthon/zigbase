@@ -39,6 +39,12 @@ def check_browser(base, tmp_path, token, admin, rid):
                 return new Promise(() => {});
               }
               const res = await fetch(url, init);
+              if (window.dropBody) {
+                await res.body.cancel();
+                return new Response(new ReadableStream({
+                  start(controller) { controller.error(new TypeError("body interrupted")); }
+                }), {status: res.status});
+              }
               if (window.pause === "after") {
                 await res.json();
                 window.waiting = true;
@@ -54,6 +60,7 @@ def check_browser(base, tmp_path, token, admin, rid):
           }});
           zb.authStore.save(token, null);
           window.tasks = syncCollection(zb, 'tasks');
+          window.unused = syncCollection(zb, 'tasks');
           window.other = syncCollection(zb.withAccount('elsewhere'), 'tasks');
           window.denied = async p => { try { await p; return false; } catch { return true; } };
         }""", {"token": token, "rid": rid})
@@ -159,7 +166,26 @@ def check_browser(base, tmp_path, token, admin, rid):
                 assert recovered["records"][0]["title"] == ("post-crash" if boundary == "after" else boundary)
                 a = page(ctx)
                 a.evaluate("tasks.read()")
+            # A response can fail after headers. The sent envelope survives
+            # all retries, and neither a stale nor a signed-out handle owns it.
+            checks = a.evaluate("""async () => {
+              window.sent = [];
+              window.dropBody = true;
+              const v = await tasks.update(rid, {title:"lost-body"}).catch(() => null);
+              const offline = v && !v.online && v.pending[0] === rid &&
+                !(await tasks.read()).online && sent.length === 3 &&
+                sent.every(s => JSON.stringify(s) === JSON.stringify(sent[0]));
+              window.dropBody = false;
+              const untouched = await denied(unused.clear());
+              return [!!offline, untouched];
+            }""")
+            assert checks == [True, True]
+            assert b.evaluate("async () => { zb.authStore.clear(); return denied(tasks.clear()); }")
+            assert a.evaluate("async () => (await tasks.sync()).records[0].title") == "lost-body"
+            b = page(ctx)
+            b.evaluate("tasks.read()")
             a.evaluate("tasks.clear()")
+            assert a.evaluate("denied(tasks.clear())")
             assert b.evaluate("denied(tasks.read())")
             assert b.evaluate("denied(tasks.sync())")
             assert a.evaluate("async () => { zb.authStore.clear(); return denied(tasks.sync()); }")

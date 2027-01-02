@@ -38,13 +38,15 @@ export function syncCollection<T extends ZbRecord = ZbRecord>(client: Client, na
     .then(buffer => Array.from(new Uint8Array(buffer)).join("."));
   let seen = new Map<string, string>();
   let epoch: string | undefined;
+  let closed = false;
   type Partition = { epoch: string; state?: State<T> };
 
   function check() {
+    if (closed) throw new Error("Sync handle is closed");
     if (auth.token !== token || !auth.isValid) throw new Error("Reopen sync after signing in");
   }
 
-  async function request(edit?: Edit<T>): Promise<Response | undefined> {
+  async function request(edit?: Edit<T>): Promise<{ status: number; text: string } | undefined> {
     for (let attempt = 0; attempt < 3; attempt++) {
       check();
       try {
@@ -57,8 +59,13 @@ export function syncCollection<T extends ZbRecord = ZbRecord>(client: Client, na
             },
             body: edit && JSON.parse(edit.body),
           });
-        if (response.status !== 429 && response.status < 500) return response;
-        if (!edit && attempt === 2) return response;
+        // Fetch resolves at headers. Read the body inside the transport
+        // retry boundary, but parse complete responses outside it.
+        const status = response.status;
+        if (status === 200) return { status, text: await response.text() };
+        if ((status !== 429 && status < 500) || (!edit && attempt === 2)) {
+          return { status, text: "" };
+        }
         await response.body?.cancel();
       } catch (err) {
         if (!(err instanceof TypeError || err instanceof DOMException)) throw err;
@@ -102,7 +109,7 @@ export function syncCollection<T extends ZbRecord = ZbRecord>(client: Client, na
         }
         try {
           if (response.status !== 200) throw new Error("Sync pull failed: " + response.status);
-          const snapshot = parseSnapshot<T>(await response.text());
+          const snapshot = parseSnapshot<T>(response.text);
           check();
           state ??= { session, snapshot, online: true, suspended: false, edits: [] };
           if (state.session !== session || state.snapshot.scope !== snapshot.scope) {
@@ -142,7 +149,7 @@ export function syncCollection<T extends ZbRecord = ZbRecord>(client: Client, na
           break;
         }
         if (response.status === 200) {
-          const ack = await response.json();
+          const ack = JSON.parse(response.text);
           if (ack?.outcome !== "committed" && ack?.outcome !== "stale") {
             throw new Error("Invalid sync acknowledgement");
           }
@@ -192,8 +199,14 @@ export function syncCollection<T extends ZbRecord = ZbRecord>(client: Client, na
       });
     },
     clear: () => locked<Partition, void>(key, async (partition, save) => {
+      const session = await fingerprint;
+      check();
+      if (partition?.state && (!epoch || partition.state.session !== session)) {
+        throw new Error("Read or sync this session before clearing its edits");
+      }
       if (epoch && epoch !== partition?.epoch) throw new Error("Sync partition changed. Reopen sync");
       await save({ epoch: crypto.randomUUID() });
+      closed = true;
       seen.clear();
     }),
   };
