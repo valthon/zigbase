@@ -246,7 +246,7 @@ pub fn Engine(comptime config: sync.Config) type {
         };
 
         pub fn execute(a: Allocator, io: std.Io, w: *db.Db, collection: []const u8, tenancy: bool, op: Operation, hooks: Callbacks) !Result {
-            if (op.record_id.len == 0 or op.record_id.len > 128 or op.window.len > 256 or op.scope.account.len > 128 or op.scope.collection_id.len > 128) return error.InvalidScope;
+            if (!@import("records.zig").isPlausibleRecordId(op.record_id) or op.window.len > 256 or op.scope.account.len > 128 or op.scope.collection_id.len > 128) return error.InvalidScope;
             if (op.body.len > 65536) return error.PayloadTooLarge;
             const entry = for (config.collections) |e| {
                 if (std.mem.eql(u8, e.name, collection)) break e;

@@ -1,5 +1,5 @@
 """Exercise the opt-in sync routes over HTTP against disposable databases."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import json
 import os
 import subprocess
@@ -72,9 +72,9 @@ def exercise(base, url, tmp_path):
     def send(key="first", body=b'{"title":"edit"}', target=rid, **changes):
         headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json",
                    "Idempotency-Key": key, "X-Sync-Window": snapshot["window"],
-                   "X-Sync-Scope": snapshot["scope"], "X-Sync-Version": row["version"]}
+                   "X-Sync-Scope": snapshot["scope"], "X-Sync-Version": row["version"], "X-Sync-Record-Id": target}
         headers.update(changes)
-        request = urllib.request.Request(base + path + "/records/" + target, data=body, headers=headers, method="PATCH")
+        request = urllib.request.Request(base + path, data=body, headers=headers, method="PATCH")
         try:
             response = urllib.request.urlopen(request, timeout=15)
         except urllib.error.HTTPError as error:
@@ -86,6 +86,8 @@ def exercise(base, url, tmp_path):
         assert send(body=body)[0] == 400
     assert send(**{"X-Sync-Scope": "other"})[0] == 410
     assert send(**{"X-Sync-Version": "other"})[0] == 410
+    for invalid in ("", "a b", "x" * 256):
+        assert send(target=invalid)[0] == 400
     assert send(body=b'{"title":"hidden"}')[0] == 404
     assert call(base, "GET", path, token=token)[1]["rows"] == [row]
     # This fits the input limit, but the encoded row also includes metadata.
@@ -108,6 +110,13 @@ def exercise(base, url, tmp_path):
     if url:
         import psycopg
         with psycopg.connect(url) as blocker, ThreadPoolExecutor() as pool:
+            blocker.execute("LOCK TABLE _collections IN ACCESS EXCLUSIVE MODE")
+            pending = pool.submit(send)
+            try:
+                assert_blocked(url, blocker)
+                assert pending.result(timeout=8)[0] == 503
+            finally:
+                blocker.rollback()
             blocker.execute("SELECT id FROM tasks WHERE id=%s FOR UPDATE", (rid,))
             pending = pool.submit(send)
             try:
@@ -131,7 +140,7 @@ def exercise(base, url, tmp_path):
     assert call(base, "GET", path, token=token)[1]["rows"][0]["record"]["title"] == "later"
     if os.environ.get("ZIGBASE_TEST_SYNC_SDK"):
         from sync_browser import check_browser
-        check_browser(base, tmp_path, token, admin, rid)
+        check_browser(base, tmp_path, token, admin, rid, imported_rows(url, tmp_path))
     check_accounts(base, url, tmp_path, token, user["id"])
     if url:
         import psycopg
@@ -148,15 +157,36 @@ def exercise(base, url, tmp_path):
         assert send()[0] == 404
 
 
-def check_accounts(base, url, tmp_path, token, user_id):
-    import contextlib
+@contextmanager
+def database(url, tmp_path):
     import sqlite3
     if url:
         import psycopg
         conn = psycopg.connect(url, autocommit=True)
     else:
         conn = sqlite3.connect(tmp_path / "data.db", isolation_level=None)
-    with contextlib.closing(conn):
+    with closing(conn):
+        yield conn
+
+
+@contextmanager
+def imported_rows(url, tmp_path):
+    ids = ["task:1", "task%3A1", "a/b", "+", ".", "..", "x" * 255]
+    arg = "%s" if url else "?"
+    with database(url, tmp_path) as conn:
+        for ident in ids:
+            conn.execute(f"INSERT INTO tasks(id,title,created,updated) VALUES({arg},'import','t','t')", (ident,))
+        try:
+            yield ids
+        finally:
+            for ident in ids:
+                conn.execute(f"DELETE FROM tasks WHERE id={arg}", (ident,))
+
+
+def check_accounts(base, url, tmp_path, token, user_id):
+    if url:
+        import psycopg
+    with database(url, tmp_path) as conn:
         for account in ("a", "b"):
             conn.execute(f"INSERT INTO _accounts(id,created,updated,slug) VALUES('{account}','t','t','{account}')")
             conn.execute(f"INSERT INTO notes(id,created,updated,title,account) VALUES('{account}','t','t','note','{account}')")
@@ -173,7 +203,7 @@ def check_accounts(base, url, tmp_path, token, user_id):
                 headers.update({"Idempotency-Key": "note", "Content-Type": "application/json",
                                 "X-Sync-Scope": snapshot["scope"], "X-Sync-Window": snapshot["window"],
                                 "X-Sync-Version": snapshot["rows"][0]["version"]})
-                target += "/records/a"
+                headers["X-Sync-Record-Id"] = "a"
                 body = b'{"title":"changed"}'
             try:
                 response = urllib.request.urlopen(urllib.request.Request(target, data=body, headers=headers, method="PATCH" if body else "GET"), timeout=15)
@@ -207,7 +237,7 @@ def check_accounts(base, url, tmp_path, token, user_id):
         conn.execute("UPDATE _memberships SET status='suspended' WHERE id='m'")
         assert request("a", snap)[0] == 401
         # Oversize snapshots are errors, never partial successes.
-        with contextlib.closing(conn.cursor()) as cursor:
+        with closing(conn.cursor()) as cursor:
             cursor.executemany(f"INSERT INTO tasks(id,title,created,updated) VALUES({arg},'visible','t','t')", [(str(i),) for i in range(501)])
         status, failure, _ = call(base, "GET", "/api/sync/v1/collections/tasks", token=token)
         assert status == 413 and "rows" not in failure

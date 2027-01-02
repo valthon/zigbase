@@ -24,8 +24,8 @@ def patch(base, token, snapshot, key, title):
     row = snapshot["rows"][0]
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json",
                "Idempotency-Key": key, "X-Sync-Scope": snapshot["scope"],
-               "X-Sync-Window": snapshot["window"], "X-Sync-Version": row["version"]}
-    req = urllib.request.Request(base + PATH + "/records/" + row["id"],
+               "X-Sync-Record-Id": row["id"], "X-Sync-Window": snapshot["window"], "X-Sync-Version": row["version"]}
+    req = urllib.request.Request(base + PATH,
                                  data=json.dumps({"title": title}).encode(), headers=headers, method="PATCH")
     try:
         response = urllib.request.urlopen(req, timeout=15)

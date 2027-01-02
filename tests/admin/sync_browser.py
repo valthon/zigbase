@@ -5,7 +5,7 @@ from pathlib import Path
 from test_idempotency import call
 
 
-def check_browser(base, tmp_path, token, admin, rid):
+def check_browser(base, tmp_path, token, admin, rid, imported_rows):
     from playwright.sync_api import Error, sync_playwright
 
     dist = Path(os.environ["ZIGBASE_TEST_SYNC_SDK"])
@@ -33,12 +33,22 @@ def check_browser(base, tmp_path, token, admin, rid):
             if (window.offline) throw new TypeError("offline");
             if (init.method === 'PATCH') {
               sent.push([init.headers.get("Idempotency-Key"), init.headers.get("X-Sync-Window"),
-                         init.headers.get("X-Sync-Version"), init.body]);
+                         init.headers.get("X-Sync-Version"), init.headers.get("X-Sync-Record-Id"), init.body]);
               if (window.pause === "before") {
                 window.waiting = true;
                 return new Promise(() => {});
               }
+              if (window.verifyTarget) {
+                const headers = new Headers(init.headers);
+                headers.set("X-Sync-Record-Id", window.verifyTarget);
+                const wrong = await fetch(url, {...init, headers});
+                if (wrong.status !== 410) throw new Error("Version accepted for another ID");
+              }
               const res = await fetch(url, init);
+              if (window.verifyTarget) {
+                const replay = await (await fetch(url, init)).json();
+                if (!replay.replayed || replay.outcome !== "committed") throw new Error("Missing replay");
+              }
               if (window.dropBody) {
                 await res.body.cancel();
                 return new Response(new ReadableStream({
@@ -199,5 +209,18 @@ def check_browser(base, tmp_path, token, admin, rid):
             assert b.evaluate("denied(tasks.read())")
             assert b.evaluate("denied(tasks.sync())")
             assert a.evaluate("async () => { zb.authStore.clear(); return denied(tasks.sync()); }")
+            with imported_rows as ids:
+                c = page(ctx)
+                assert c.evaluate("""async ids => {
+                  await tasks.sync();
+                  for (const [i, id] of ids.entries()) {
+                    window.verifyTarget = ids[(i + 1) % ids.length];
+                    const v = await tasks.update(id, {title: "edit" + i});
+                    if (v.pending.length || v.conflicts.length ||
+                        !ids.every((key, j) => v.records.find(r => r.id === key)?.title ===
+                          (j <= i ? "edit" + j : "import"))) return false;
+                  }
+                  return true;
+                }""", ids)
         finally:
             ctx.close()

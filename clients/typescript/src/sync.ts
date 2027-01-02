@@ -51,10 +51,10 @@ export function syncCollection<T extends ZbRecord = ZbRecord>(client: Client, na
       check();
       try {
         const response = await client.fetch(edit ? "PATCH" : "GET",
-          edit ? path + "/records/" + encodeURIComponent(edit.base.id) : path, {
+          path, {
             signal: AbortSignal.timeout(15000), credentials: "omit", redirect: "error",
             headers: edit && {
-              "Idempotency-Key": edit.key, "X-Sync-Scope": edit.scope,
+              "X-Sync-Record-Id": edit.base.id, "Idempotency-Key": edit.key, "X-Sync-Scope": edit.scope,
               "X-Sync-Version": edit.base.version, "X-Sync-Window": edit.window,
             },
             body: edit && JSON.parse(edit.body),

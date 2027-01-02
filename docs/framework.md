@@ -1971,8 +1971,8 @@ candidates and returns at most 500 visible rows, 64 KiB per encoded row and
 encoding. Exceeding any of these limits returns HTTP 413. The candidate budget covers the whole collection, including
 other tenants. Four concurrent pulls per app configuration are allowed. A
 five-second budget is checked between rows and before commit. PostgreSQL also
-limits individual statements to five seconds during pulls and inside the
-PATCH transaction, including waits for authorization and record locks.
+limits individual statements to five seconds during pulls, PATCH preflight
+reads and the PATCH write transaction, including waits for authorization and record locks.
 A timeout rolls back the edit. Retry HTTP 503 with the original mutation key
 and payload. A failed pull never replaces
 a snapshot. Suspend access if current authorization cannot be confirmed.
@@ -1983,7 +1983,7 @@ snapshot rolls back with HTTP 413 and leaves the mutation key available.
 Other writers or different visibility rules can still put a reader over
 budget. Reduce the data through ordinary CRUD and pull again to recover.
 
-Send `PATCH /api/sync/v1/collections/tasks/records/{id}` with these headers.
+Send `PATCH /api/sync/v1/collections/tasks` with these headers.
 
 | Header | Value |
 | --- | --- |
@@ -1991,6 +1991,7 @@ Send `PATCH /api/sync/v1/collections/tasks/records/{id}` with these headers.
 | `Idempotency-Key` | Unique mutation ID of 1–128 bytes |
 | `X-Sync-Scope` | Snapshot scope |
 | `X-Sync-Window` | Snapshot window |
+| `X-Sync-Record-Id` | Literal target ID, 1–255 printable non-space ASCII bytes. Do not URL-encode. |
 | `X-Sync-Version` | Target row version |
 
 The body is a nonempty JSON object up to 64 KiB, such as `{"title":"Pack"}`.

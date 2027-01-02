@@ -122,7 +122,7 @@ fn snapshot(a: std.mem.Allocator, io: std.Io, r: *db.Db, col: Collection, contex
             const temp = scratch.allocator();
             if (std.Io.Timestamp.now(io, .boot).nanoseconds > deadline) return error.Busy;
             const id = batch.columnText(0);
-            if (id.len == 0 or id.len > 128) return error.TooLarge;
+            if (!records.isPlausibleRecordId(id)) return error.TooLarge;
             if (rows >= 500) return error.TooLarge;
             const rev = try revisions.parseRevision(batch.columnText(@intCast(3 + col.fields.len)));
             const record = records.rowToObject(temp, &batch, col, null) catch |err| switch (err) {
@@ -214,6 +214,13 @@ fn required(ctx: *http.RequestCtx, name: []const u8) ![]const u8 {
     return value;
 }
 
+fn beginRead(r: *db.Db) !void {
+    if (db.dbBackend(r) != .postgres) return r.begin();
+    try r.exec("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;");
+    errdefer r.rollback() catch |err| std.log.err("sync read rollback: {s}", .{@errorName(err)});
+    try r.exec("SET LOCAL statement_timeout = '5s';");
+}
+
 fn Routes(comptime config: sync.Config) type {
     const Engine = receipts.Engine(config);
     return struct {
@@ -241,9 +248,8 @@ fn Routes(comptime config: sync.Config) type {
             const deadline = std.Io.Timestamp.now(app.io, .boot).nanoseconds + 5 * std.time.ns_per_s;
             var r = try app.pool.acquireReader();
             defer if (r.inTransaction()) r.close() else app.pool.releaseReader(&r);
-            if (db.dbBackend(&r) == .postgres) try r.exec("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;") else try r.begin();
+            try beginRead(&r);
             errdefer r.rollback() catch |err| std.log.err("sync snapshot rollback: {s}", .{@errorName(err)});
-            if (db.dbBackend(&r) == .postgres) try r.exec("SET LOCAL statement_timeout = '5s';");
             const col = try sync.checkLive(a, &r, entry, app.tenancy.enabled);
             const identity = try Identity.read(ctx, &r, col, null);
             if (policy.decide(col, .list, &identity.context) == .deny_locked) return error.Forbidden;
@@ -258,7 +264,8 @@ fn Routes(comptime config: sync.Config) type {
             defer records.last_errors = null;
             const a = ctx.allocator.a;
             const app = ctx.app.?;
-            const id = ctx.param("id") orelse return error.InvalidScope;
+            const id = try required(ctx, "x-sync-record-id");
+            if (!records.isPlausibleRecordId(id)) return error.InvalidScope;
             if (ctx.body.len > 65536) return error.TooLarge;
             if (!std.ascii.eqlIgnoreCase(std.mem.sliceTo(ctx.content_type, ';'), "application/json")) return error.InvalidScope;
             const data = (std.json.parseFromSlice(std.json.Value, a, ctx.body, .{ .duplicate_field_behavior = .@"error" }) catch return error.InvalidScope).value;
@@ -269,15 +276,25 @@ fn Routes(comptime config: sync.Config) type {
                 } else return error.InvalidScope;
                 if (value == .object or value == .array) return error.InvalidScope;
             }
+            // Finish metadata reads before taking the sole writer. The receipt
+            // transaction rechecks identity, schema and access under locks.
+            const col, const identity, const versions = preflight: {
+                var r = try app.pool.acquireReader();
+                defer if (r.inTransaction()) r.close() else app.pool.releaseReader(&r);
+                try beginRead(&r);
+                errdefer r.rollback() catch |err| std.log.err("sync preflight rollback: {s}", .{@errorName(err)});
+                const target = try sync.checkLive(a, &r, entry, app.tenancy.enabled);
+                const caller = try Identity.read(ctx, &r, target, data);
+                const tokens = try receipts.Versions.init(&r, caller.scope, config.retention_seconds);
+                try r.commit();
+                break :preflight .{ target, caller, tokens };
+            };
+            if (!eq(u8, try required(ctx, "x-sync-scope"), &versions.scope)) return error.InvalidWindow;
+            const base = try versions.decode(id, try required(ctx, "x-sync-version"));
             const w = app.pool.acquireWriter();
             defer app.pool.releaseWriter();
             defer app.pool.recoverWriter() catch |err| std.log.err("sync writer recovery: {s}", .{@errorName(err)});
             if (!w.isHealthy()) return error.WriterUnavailable;
-            const col = try sync.checkLive(a, w, entry, app.tenancy.enabled);
-            const identity = try Identity.read(ctx, w, col, data);
-            const versions = try receipts.Versions.init(w, identity.scope, config.retention_seconds);
-            if (!eq(u8, try required(ctx, "x-sync-scope"), &versions.scope)) return error.InvalidWindow;
-            const base = try versions.decode(id, try required(ctx, "x-sync-version"));
             var mutation = Mutation{ .versions = versions, .ctx = ctx, .context = identity.context, .target = col };
             const result = try Engine.execute(a, app.io, w, col.name, app.tenancy.enabled, .{
                 .scope = identity.scope,

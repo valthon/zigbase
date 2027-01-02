@@ -362,7 +362,7 @@ pub fn Server(comptime gates: Gates) type {
             };
             if (build_options.sync) t = t ++ &[_]router.Route{
                 .{ .method = .GET, .pattern = "/api/sync/v1/collections/:col", .handler = @import("sync_http.zig").handle },
-                .{ .method = .PATCH, .pattern = "/api/sync/v1/collections/:col/records/:id", .handler = @import("sync_http.zig").handle },
+                .{ .method = .PATCH, .pattern = "/api/sync/v1/collections/:col", .handler = @import("sync_http.zig").handle },
             };
             if (build_options.query_workbench) t = t ++ &[_]router.Route{
                 .{ .method = .GET, .pattern = "/api/query-workbench/stats", .handler = @import("api/query_workbench.zig").stats },
