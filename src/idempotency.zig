@@ -220,7 +220,12 @@ fn Ledger(comptime limits: Limits, comptime windowed: bool) type {
             try insert.bindText(4, encoded orelse storage[0..len]);
             try insert.bindInt(5, now + limits.retention_seconds);
             _ = try insert.step();
+            // The sync fixture can terminate at the two ambiguous reply boundaries.
+            // Other executables compile out both calls.
+            const root = @import("root");
+            if (comptime windowed and @hasDecl(root, "syncFixtureCommitBoundary")) root.syncFixtureCommitBoundary("before");
             try conn.commit();
+            if (comptime windowed and @hasDecl(root, "syncFixtureCommitBoundary")) root.syncFixtureCommitBoundary("after");
             return .{ .storage = storage, .len = len, .replayed = false };
         }
     };

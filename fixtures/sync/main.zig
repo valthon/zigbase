@@ -1,7 +1,17 @@
 const std = @import("std");
 const zb = @import("zigbase");
 
+var crash_at: ?[]const u8 = null;
+
+// Exit without unwinding the writer, sending a response or running shutdown hooks.
+pub fn syncFixtureCommitBoundary(point: []const u8) void {
+    if (crash_at) |selected| {
+        if (std.mem.eql(u8, selected, point)) std.process.exit(86);
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
+    crash_at = init.environ_map.get("SYNC_FIXTURE_CRASH");
     return zb.App(.{
         .tenancy = .{ .enabled = true, .auth_collection = "users" },
         .sync = zb.SyncConfig{

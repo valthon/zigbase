@@ -1,4 +1,5 @@
 """Exercise the opt-in sync routes over HTTP against disposable databases."""
+from contextlib import contextmanager
 import json
 import os
 import subprocess
@@ -12,26 +13,38 @@ from test_idempotency import call
 from test_rest_idempotency import setup
 
 
-@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
-def test_sync_http(tmp_path, backend):
+def provision(tmp_path, backend, url):
     binary = os.environ.get("ZIGBASE_TEST_SYNC_BINARY")
-    url = os.environ.get("ZIGBASE_SYNC_PG_TEST_URL") if backend == "postgres" else None
     if not binary or (backend == "postgres" and not url):
         pytest.skip("requires sync fixture and dedicated database")
     env = {**os.environ, "ZIGBASE_DATA_DIR": str(tmp_path), "ZIGBASE_SERVE_BACKGROUND": "0"}
     env.pop("ZIGBASE_DB_URL", None)
+    env.pop("SYNC_FIXTURE_CRASH", None)
     if url:
         env["ZIGBASE_DB_URL"] = url
     subprocess.run([binary, "superuser", "create", "--email", "admin@x.io", "--password", "adminpassword"], env=env, check=True, capture_output=True, timeout=30)
+    return binary, env
+
+
+@contextmanager
+def running(binary, env, tmp_path):
     with _reserve_port() as port:
         log_path = tmp_path / "sync.log"
         with log_path.open("wb") as log:
             proc = subprocess.Popen([binary, "serve", "--insecure-cookies"], env={**env, "ZIGBASE_HTTP_PORT": str(port)}, stdout=log, stderr=subprocess.STDOUT)
         try:
-            _wait_reachable_or_fail(proc, port, str(log_path))
-            exercise(f"http://127.0.0.1:{port}", url, tmp_path)
+            _wait_reachable_or_fail(proc, port, str(log_path), serve_file=tmp_path / "serve.json")
+            yield f"http://127.0.0.1:{port}", proc
         finally:
             _stop_server(proc)
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+def test_sync_http(tmp_path, backend):
+    url = os.environ.get("ZIGBASE_SYNC_PG_TEST_URL") if backend == "postgres" else None
+    binary, env = provision(tmp_path, backend, url)
+    with running(binary, env, tmp_path) as (base, _):
+        exercise(base, url, tmp_path)
 
 
 def exercise(base, url, tmp_path):

@@ -217,7 +217,19 @@ pub fn read(a: Allocator, w: *db.Db, col: schema.Collection, record_id: []const 
     defer s.finalize();
     try s.bindText(1, record_id);
     if (!try s.step()) return null;
-    const text = s.columnText(0);
+    return try parseRevision(s.columnText(0));
+}
+
+/// A correlated projection keeps a missing revision visible as NULL. An
+/// inner join would silently drop a live, authorized row from the snapshot.
+pub fn projection(a: Allocator, w: *db.Db, col: schema.Collection) Error![]u8 {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const o = try Objects.init(&arena, w, col);
+    return a.print("(SELECT revision FROM {s}.{s} WHERE {s}.id={s}.id)", .{ o.prefix, o.side, o.side, o.base });
+}
+
+pub fn parseRevision(text: []const u8) Error![32]u8 {
     if (text.len != 32) return error.Conflict;
     for (text) |digit| if (!std.ascii.isHex(digit) or std.ascii.isUpper(digit)) return error.Conflict;
     return text[0..32].*;

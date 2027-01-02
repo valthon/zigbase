@@ -180,7 +180,7 @@ pub fn isPlausibleRecordId(s: []const u8) bool {
 /// before lexing so a giant or deeply-nested expression can't exhaust CPU/stack.
 pub const max_filter_len = 4096;
 
-fn columnList(alloc: std.mem.Allocator, col: schema.Collection) ![]u8 {
+pub fn columnList(alloc: std.mem.Allocator, col: schema.Collection) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     try out.appendSlice(alloc, "\"id\",\"created\",\"updated\"");
@@ -256,7 +256,7 @@ fn freePartialRow(alloc: std.mem.Allocator, obj: std.json.ObjectMap, keys: ?[]co
     if (keys == null) freeRecord(alloc, .{ .object = obj }) else freeInternedRecord(alloc, .{ .object = obj });
 }
 
-fn rowToObject(alloc: std.mem.Allocator, stmt: *db.Stmt, col: schema.Collection, keys: ?[]const []const u8) !std.json.Value {
+pub fn rowToObject(alloc: std.mem.Allocator, stmt: *db.Stmt, col: schema.Collection, keys: ?[]const []const u8) !std.json.Value {
     var obj: std.json.ObjectMap = .empty;
     // A mid-row read can fail AFTER id/created/updated + earlier fields are in place — e.g. an
     // encrypted field whose envelope fails closed (error.BadEnvelope). Free the partial record so

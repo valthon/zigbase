@@ -6,7 +6,7 @@ from test_idempotency import call
 
 
 def check_browser(base, tmp_path, token, admin, rid):
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import Error, sync_playwright
 
     dist = Path(os.environ["ZIGBASE_TEST_SYNC_SDK"])
     profile = tmp_path / "profile"
@@ -34,7 +34,16 @@ def check_browser(base, tmp_path, token, admin, rid):
             if (init.method === 'PATCH') {
               sent.push([init.headers.get("Idempotency-Key"), init.headers.get("X-Sync-Window"),
                          init.headers.get("X-Sync-Version"), init.body]);
+              if (window.pause === "before") {
+                window.waiting = true;
+                return new Promise(() => {});
+              }
               const res = await fetch(url, init);
+              if (window.pause === "after") {
+                await res.json();
+                window.waiting = true;
+                return new Promise(() => {});
+              }
               if (window.lose) {
                 window.offline = true;
                 throw new TypeError("reply lost");
@@ -123,6 +132,33 @@ def check_browser(base, tmp_path, token, admin, rid):
                 tasks.update(rid, {title:'first'}), tasks.update(rid, {title:'second'})]);
               return [a.status, b.status];
             }""") == ["fulfilled", "rejected"]
+            # Kill a renderer after its sending checkpoint, then after a real
+            # HTTP commit but before the SDK can persist the acknowledgement.
+            for boundary in ("before", "after"):
+                a.evaluate("""point => {
+                  window.pause = point;
+                  void tasks.update(rid, {title: point});
+                }""", boundary)
+                a.wait_for_function("window.waiting === true", timeout=10000)
+                envelope = a.evaluate("sent.at(-1)")
+                with a.expect_event("crash", timeout=5000):
+                    try:
+                        a.goto("chrome://crash", timeout=5000)
+                    except Error:
+                        # Navigation can fail before the asynchronous crash event.
+                        pass
+                a.close()
+                if boundary == "after":
+                    assert call(base, "GET", crud, token=admin)[1]["title"] == boundary
+                    assert call(base, "PATCH", crud, {"title": "post-crash"}, admin)[0] == 200
+                else:
+                    assert call(base, "GET", crud, token=admin)[1]["title"] == "first"
+                recovered = b.evaluate("tasks.sync()")
+                assert b.evaluate("sent.at(-1)") == envelope
+                assert not recovered["pending"] and not recovered["conflicts"]
+                assert recovered["records"][0]["title"] == ("post-crash" if boundary == "after" else boundary)
+                a = page(ctx)
+                a.evaluate("tasks.read()")
             a.evaluate("tasks.clear()")
             assert b.evaluate("denied(tasks.read())")
             assert b.evaluate("denied(tasks.sync())")

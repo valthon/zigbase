@@ -359,7 +359,8 @@ jobs:
           mise exec python@3.13 -- python -m pip install --quiet playwright
           mise exec python@3.13 -- python -m playwright install --with-deps chromium
           export ZIGBASE_TEST_SYNC_SDK="$GITHUB_WORKSPACE/clients/typescript/dist"
-          mise exec zig@0.17.1 -- zig build sync-fixture -Dsync=true -Dpostgres=true -Ddurable-realtime=true
+          mise exec zig@0.17.1 -- zig build sync-fixture -Dsync=true -Dpostgres=true -Ddurable-realtime=true -Doptimize=fast
+          export ZIGBASE_SYNC_MEASURE="$RUNNER_TEMP"
           export ZIGBASE_TEST_SYNC_BINARY="$GITHUB_WORKSPACE/zig-out/bin/sync-fixture"
           mise exec python@3.13 -- python - <<'PYTHON'
           import os, psycopg, pytest
@@ -367,9 +368,12 @@ jobs:
           url = os.environ["ZIGBASE_PG_TEST_URL"]
           with psycopg.connect(url, autocommit=True) as conn:
               conn.execute("CREATE DATABASE zbsynctest")
+              conn.execute("CREATE DATABASE zbsyncrecovery")
+          os.environ["ZIGBASE_SYNC_RECOVERY_PG_TEST_URL"] = urlsplit(url)._replace(path="/zbsyncrecovery").geturl()
           os.environ["ZIGBASE_SYNC_PG_TEST_URL"] = urlsplit(url)._replace(path="/zbsynctest").geturl()
-          raise SystemExit(pytest.main(["tests/admin/test_sync_http.py", "-q"]))
+          raise SystemExit(pytest.main(["tests/admin/test_sync_http.py", "tests/admin/test_sync_recovery.py", "-q"]))
           PYTHON
+          cat "$RUNNER_TEMP/sqlite.json" "$RUNNER_TEMP/postgres.json"
       - name: Rails PostgreSQL row-source integration
         run: |
           mise exec python@3.13 -- python -m pip install --quiet pytest -r tools/rails/requirements-postgres.txt

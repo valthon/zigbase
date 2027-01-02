@@ -2,6 +2,7 @@
 const std = @import("std");
 const http = @import("http.zig");
 const sync = @import("sync.zig");
+const revisions = @import("sync_revisions.zig");
 const receipts = @import("sync_receipts.zig");
 const db = @import("db.zig");
 const records = @import("records.zig");
@@ -167,8 +168,26 @@ fn Routes(comptime config: sync.Config) type {
             const versions = try receipts.Versions.init(&r, identity.scope, config.retention_seconds);
             const window = try Engine.issue(a, app.io, &r, identity.scope);
             const table = try @import("ddl.zig").quoteIdent(a, col.name);
-            var ids = try r.prepare(try a.printSentinel("SELECT id FROM {s} ORDER BY id LIMIT 2001;", .{table}, 0));
-            defer ids.finalize();
+            // Preserve the collection-wide work ceiling before applying visibility.
+            {
+                var count = try r.prepare(try a.printSentinel("SELECT count(*) FROM (SELECT 1 FROM {s} LIMIT 2001) AS candidates;", .{table}, 0));
+                defer count.finalize();
+                if (!try count.step() or count.columnInt(0) > 2000) return error.TooLarge;
+            }
+            const dialect = db.dbDialect(&r);
+            const allow = records.Guard{ .where_sql = dialect.constTrue() };
+            const list = try policy.compilePredicate(a, &r, col, .list, &identity.context) orelse allow;
+            const get = try policy.compilePredicate(a, &r, col, .view, &identity.context) orelse allow;
+            if (list.joins.len != 0 or get.joins.len != 0) return error.SyncUnsupportedRule;
+            // The PostgreSQL driver buffers the entire result. Bound the number
+            // of records per exchange, always in the same repeatable snapshot.
+            // Resume on the immutable PK so later batches never rescan an offset.
+            const sql = try a.printSentinel("SELECT {s},{s} FROM {s} WHERE ({s}) AND ({s}) AND (? = 0 OR id > ?) ORDER BY id LIMIT 16;", .{
+                try records.columnList(a, col), try revisions.projection(a, &r, col), table, list.where_sql, get.where_sql,
+            }, 0);
+            var batch = try r.prepare(try @import("sql/param_sink.zig").renumberZ(a, dialect, sql));
+            defer batch.finalize();
+            const cursor = try records.bindParams(&batch, get.params, try records.bindParams(&batch, list.params, 1));
             var out = std.Io.Writer.Allocating.init(a);
             const header = try std.json.Stringify.valueAlloc(a, .{ .scope = &versions.scope, .generation = versions.generation_id, .window = window }, .{});
             try out.writer.writeAll(header[0 .. header.len - 1]);
@@ -176,26 +195,31 @@ fn Routes(comptime config: sync.Config) type {
             // Discard policy, hydration and encoding scratch after each row.
             // Keep only the bounded wire representation in the response.
             var scratch = std.heap.FixedBufferAllocator.init(try a.alloc(u8, 1024 * 1024));
-            var candidates: usize = 0;
+            var last_id: []const u8 = "";
             var rows: usize = 0;
-            while (try ids.step()) {
-                scratch.reset();
-                const temp = scratch.allocator();
-                candidates += 1;
-                if (candidates > 2000) return error.TooLarge;
-                if (std.Io.Timestamp.now(app.io, .boot).nanoseconds > deadline) return error.Busy;
-                const id = ids.columnText(0);
-                if (id.len == 0 or id.len > 128) return error.TooLarge;
-                if (!try visible(temp, &r, col, id, identity.context)) continue;
-                if (rows >= 500) return error.TooLarge;
-                const rev = (try @import("sync_revisions.zig").read(temp, &r, col, id)) orelse return error.MissingRevision;
-                const record = (try records.get(temp, &r, col, id)) orelse return error.MissingRevision;
-                const version = versions.encode(id, rev);
-                const row = try std.json.Stringify.valueAlloc(temp, .{ .id = id, .version = &version, .record = record }, .{});
-                if (row.len > 65536 or out.written().len + row.len + 3 > 1048576) return error.TooLarge;
-                if (rows != 0) try out.writer.writeByte(',');
-                try out.writer.writeAll(row);
-                rows += 1;
+            while (true) {
+                const start = rows;
+                try batch.bindInt(cursor, @intCast(start));
+                try batch.bindText(cursor + 1, last_id);
+                while (try batch.step()) {
+                    scratch.reset();
+                    const temp = scratch.allocator();
+                    if (std.Io.Timestamp.now(app.io, .boot).nanoseconds > deadline) return error.Busy;
+                    const id = batch.columnText(0);
+                    if (id.len == 0 or id.len > 128) return error.TooLarge;
+                    if (rows >= 500) return error.TooLarge;
+                    const rev = try revisions.parseRevision(batch.columnText(@intCast(3 + col.fields.len)));
+                    const record = try records.rowToObject(temp, &batch, col, null);
+                    const version = versions.encode(id, rev);
+                    const row = try std.json.Stringify.valueAlloc(temp, .{ .id = id, .version = &version, .record = record }, .{});
+                    if (row.len > 65536 or out.written().len + row.len + 3 > 1048576) return error.TooLarge;
+                    if (rows != 0) try out.writer.writeByte(',');
+                    try out.writer.writeAll(row);
+                    rows += 1;
+                    if (rows - start == 16) last_id = try a.dupe(u8, id);
+                }
+                if (rows - start < 16) break;
+                batch.reset();
             }
             try out.writer.writeAll("]}");
             if (std.Io.Timestamp.now(app.io, .boot).nanoseconds > deadline) return error.Busy;

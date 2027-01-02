@@ -1962,7 +1962,10 @@ Treat scope, window and version as opaque strings. Partition local data by
 origin, user, account, collection and scope. Discard late responses from an old
 scope. A new window alone does not imply a row changed.
 
-No query parameters or paging are supported. A pull checks at most 2,000
+The server reads batches of up to 16 records in the same database snapshot.
+See the [recovery tests and resource measurements](../diagnostics/collection-sync/README.md)
+for sizing examples. No client query parameters or paging are supported.
+A pull checks at most 2,000
 candidates and returns at most 500 visible rows, 64 KiB per encoded row and
 1 MiB total. The candidate budget covers the whole collection, including
 other tenants. Four concurrent pulls per app configuration are allowed. A
