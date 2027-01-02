@@ -18,6 +18,11 @@
       "import": "./dist/realtime-entry.js",
       "require": "./dist/realtime-entry.cjs"
     },
+    "./sync": {
+      "types": "./dist/sync.d.ts",
+      "import": "./dist/sync.js",
+      "require": "./dist/sync.cjs"
+    },
     "./typed": {
       "types": "./dist/typed.d.ts",
       "import": "./dist/typed.js",

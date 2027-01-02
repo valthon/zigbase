@@ -1,5 +1,15 @@
-import os, re, socket, subprocess, tempfile, time, shutil, pathlib, pytest
-import json, urllib.request, urllib.error
+import os
+import re
+import socket
+import subprocess
+import tempfile
+import time
+import shutil
+import pathlib
+import pytest
+import json
+import urllib.request
+import urllib.error
 from contextlib import ExitStack, contextmanager
 from _bin import resolve_binary
 
@@ -195,7 +205,7 @@ def _stop_server(proc):
         proc.wait(timeout=5)
 
 
-def _wait_reachable_or_fail(proc, port, log_path, timeout_s=5.0, *, log_start=0):
+def _wait_reachable_or_fail(proc, port, log_path, timeout_s=5.0, *, log_start=0, serve_file=None):
     """Require HTTP health readiness, not merely an open socket; raise instead of returning
     silently if the server dies early or never comes up. A fixture that raises here
     fails cleanly at setup, instead of yielding a base URL nothing is listening on and
@@ -223,6 +233,14 @@ def _wait_reachable_or_fail(proc, port, log_path, timeout_s=5.0, *, log_start=0)
             listening = (re.search(r'zigbase listening on http://[^"\\\s]+:' + str(port) + r'\b', output) or
                          re.search(r"Listening on port " + str(port) + r"\b", output))
             own_process = re.search(r"\* Root pid: " + str(proc.pid) + r"(?:\s|$)", output)
+            if listening and not own_process and serve_file is not None:
+                # Optimized builds omit facil.io's debug PID banner. Require
+                # the tracked server's own readiness file in that case.
+                try:
+                    ready = json.loads(serve_file.read_text())
+                    own_process = ready.get("pid") == proc.pid and ready.get("port") == port
+                except (OSError, ValueError):
+                    pass
             if listening and own_process:
                 try:
                     with opener.open(f"http://127.0.0.1:{port}/api/health", timeout=0.2) as response:

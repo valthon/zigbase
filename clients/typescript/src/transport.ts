@@ -4,6 +4,8 @@ import { parseErrorResponse } from "./errors.js";
 export type QueryValue = string | number | boolean | undefined | null;
 
 export interface RequestOptions {
+  credentials?: RequestCredentials;
+  redirect?: RequestRedirect;
   method?: string;
   query?: Record<string, QueryValue>;
   body?: unknown;
@@ -151,7 +153,10 @@ export class Transport {
         body = JSON.stringify(opts.body);
       }
     }
-    return { method: opts.method ?? "GET", headers, body, signal };
+    const init: RequestInit = { method: opts.method ?? "GET", headers, body, signal };
+    if (opts.credentials) init.credentials = opts.credentials;
+    if (opts.redirect) init.redirect = opts.redirect;
+    return init;
   }
 
   /**

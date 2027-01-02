@@ -23,6 +23,8 @@ export interface ClientOptions {
 }
 
 export interface SendOptions {
+  credentials?: RequestCredentials;
+  redirect?: RequestRedirect;
   query?: Record<string, string | number | boolean | undefined>;
   body?: unknown;
   headers?: Record<string, string>;
@@ -33,6 +35,7 @@ export interface SendOptions {
 
 export interface Client {
   readonly baseUrl: string;
+  readonly accountId?: string;
   readonly authStore: AuthStore;
   readonly files: FilesService;
   readonly accounts: AccountsService;
@@ -94,6 +97,7 @@ export function createClient(baseUrl: string, opts: ClientOptions = {}): Client 
   };
 
   const client: Client = {
+    accountId: opts.accountId,
     baseUrl: normalizedBase,
     authStore,
     get files() {

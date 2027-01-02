@@ -83,6 +83,23 @@ pub const Migrator = struct {
         };
     }
 
+    /// Invalidate issued sync windows after restoring a database backup.
+    pub fn rotateSyncWindows(self: *Migrator) !void {
+        if (!@import("build_options").sync) @compileError("rotateSyncWindows requires -Dsync=true");
+        try @import("sync_receipts.zig").rotate(self.io, self.db);
+    }
+
+    /// Remove verified revision objects before an offline table replacement
+    /// or unenrollment. A still-enrolled collection is backfilled at startup.
+    pub fn detachSyncRevisions(self: *Migrator, name: []const u8) !void {
+        if (!@import("build_options").sync) @compileError("detachSyncRevisions requires -Dsync=true");
+        if (!self.db.inTransaction()) return error.SyncRequiresTransaction;
+        try @import("schema_gen.zig").lock(self.db);
+        const col = try collections_mod.getByName(self.arena, self.db, name) orelse return error.NotFound;
+        defer col.deinit(self.arena);
+        if (!try @import("sync_revisions.zig").detach(self.arena, self.db, col)) return error.SyncNotEnrolled;
+    }
+
     /// Run raw SQL verbatim on the active backend. Backend-specific: the caller owns dialect
     /// correctness (see the module doc). Prefer `execLowered` for portable DDL/seeds.
     pub fn exec(self: *Migrator, sql: [:0]const u8) db.DbError!void {

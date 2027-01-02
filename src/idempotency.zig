@@ -60,8 +60,36 @@ pub fn Idempotency(comptime limits: Limits) type {
         limits.max_result_bytes == 0 or limits.max_result_bytes > 1048576 or
         limits.cleanup_batch == 0 or limits.cleanup_batch > 1024)
         @compileError("invalid idempotency limits: namespace 1..128, entries 1..1000000, retention 1..31536000, payload/result 1..1048576, cleanup 1..1024");
+    return Ledger(limits, false);
+}
+
+// The engine owns a namespace outside the 1..128 byte range supported by
+// public operations. Even older applications cannot prune sync receipts.
+const sync_prefix = "zigbase.sync.v1:";
+const sync_namespace = sync_prefix ++ @as([129 - sync_prefix.len]u8, @splat('.'));
+
+pub const Admission = struct {
+    now: i64,
+    deadline: i64,
+};
+
+/// Internal, trusted adapter. The state update runs AFTER the authorization
+/// locks and before any cleanup. Only the clock floor may change on expiry.
+pub const Windowed = struct {
+    callbacks: Callbacks,
+    admit: *const fn (*db.Db, *anyopaque) anyerror!Admission,
+    principal_limit: u32,
+};
+
+pub fn syncExecute(comptime max_entries: u32, comptime retention: u32, allocator: std.mem.Allocator, conn: *db.Db, input: Input, adapter: Windowed) !Result {
+    if (!@import("build_options").sync) @compileError("sync receipts require -Dsync=true");
+    return Ledger(.{ .namespace = sync_namespace, .max_entries = max_entries, .retention_seconds = retention, .max_result_bytes = 1 }, true).execute(allocator, conn, input, adapter);
+}
+
+fn Ledger(comptime limits: Limits, comptime windowed: bool) type {
     return struct {
-        pub fn execute(allocator: std.mem.Allocator, conn: *db.Db, input: Input, callbacks: Callbacks) !Result {
+        pub fn execute(allocator: std.mem.Allocator, conn: *db.Db, input: Input, adapter: if (windowed) Windowed else Callbacks) !Result {
+            const callbacks = if (windowed) adapter.callbacks else adapter;
             const pg = db.dbDialect(conn).kind == .postgres;
             if (conn.inTransaction()) return error.NestedTransaction;
             for ([_][]const u8{ input.principal.collection, input.principal.record, input.operation, input.key }) |part| {
@@ -69,9 +97,10 @@ pub fn Idempotency(comptime limits: Limits) type {
             }
             if (input.payload.len > limits.max_payload_bytes) return error.PayloadTooLarge;
             if (input.now < 0 or input.now > @as(i64, std.math.maxInt(i64)) - limits.retention_seconds) return error.InvalidTime;
-            var scope: [64]u8 = undefined;
+            var scope: [if (windowed) 128 else 64]u8 = undefined;
+            if (windowed) hashParts(scope[0..64], &.{ input.principal.collection, input.principal.record });
             var payload_hash: [64]u8 = undefined;
-            hashParts(&scope, &.{ input.principal.collection, input.principal.record, input.operation, input.key });
+            hashParts(scope[scope.len - 64 ..][0..64], &.{ input.principal.collection, input.principal.record, input.operation, input.key });
             hashParts(&payload_hash, &.{input.payload});
 
             // SQLite's database writer lock coordinates independent processes, not
@@ -80,13 +109,20 @@ pub fn Idempotency(comptime limits: Limits) type {
             errdefer if (conn.inTransaction()) conn.rollback() catch |err| std.log.warn("idempotency rollback failed: {s}; connection state uncertain; no automatic reset; caller must stop reuse and recover the connection/pool", .{@errorName(err)});
             if (pg) try lockNamespace(conn, limits.namespace);
             try callbacks.authorize(conn, callbacks.context);
-            if (pg) {
-                try ensurePgLedger(conn);
-            } else {
-                _ = try sqliteLedgerExists(conn);
-                try conn.exec("CREATE TABLE IF NOT EXISTS _idempotency_receipts (namespace TEXT NOT NULL, scope TEXT NOT NULL, payload TEXT NOT NULL, result TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(namespace, scope));");
-                try conn.exec("CREATE INDEX IF NOT EXISTS _idempotency_expiry ON _idempotency_receipts(namespace, expires, scope);");
-            }
+            const now = if (windowed) blk: {
+                if (!try ledgerExists(conn)) return error.InvalidReceiptLedger;
+                const admission = try adapter.admit(conn, callbacks.context);
+                if (admission.now < 0 or admission.now > std.math.maxInt(i64) - @as(i64, limits.retention_seconds)) return error.InvalidTime;
+                if (admission.deadline <= admission.now) {
+                    try conn.commit();
+                    return error.WindowExpired;
+                }
+                if (admission.deadline > admission.now + limits.retention_seconds) return error.InvalidWindow;
+                break :blk admission.now;
+            } else blk: {
+                try ensureLedger(conn);
+                break :blk input.now;
+            };
             // BYTEA parameters use bounded ASCII hex through the text-only driver.
             const namespace_hex = comptime std.fmt.bytesToHex(limits.namespace, .lower);
             const namespace = if (pg) &namespace_hex else limits.namespace;
@@ -95,7 +131,7 @@ pub fn Idempotency(comptime limits: Limits) type {
             var cleanup = try conn.prepare(if (pg) "DELETE FROM _idempotency_receipts WHERE namespace=decode($1,'hex') AND scope IN (SELECT scope FROM _idempotency_receipts WHERE namespace=decode($1,'hex') AND expires<=$2 ORDER BY expires, scope LIMIT $3);" else "DELETE FROM _idempotency_receipts WHERE namespace=?1 AND scope IN (SELECT scope FROM _idempotency_receipts WHERE namespace=?1 AND expires<=?2 ORDER BY expires, scope LIMIT ?3);");
             defer cleanup.finalize();
             try cleanup.bindText(1, namespace);
-            try cleanup.bindInt(2, input.now);
+            try cleanup.bindInt(2, now);
             try cleanup.bindInt(3, limits.cleanup_batch);
             _ = try cleanup.step();
 
@@ -108,7 +144,7 @@ pub fn Idempotency(comptime limits: Limits) type {
             if (try previous.step()) {
                 // An expired target beyond this cleanup batch is removed explicitly;
                 // never report a payload conflict for an expired receipt.
-                if (previous.columnInt(2) > input.now) {
+                if (previous.columnInt(2) > now) {
                     if (!std.mem.eql(u8, previous.columnText(0), &payload_hash)) return error.PayloadConflict;
                     const body = previous.columnText(1);
                     if (previous.columnInt(3) > limits.max_result_bytes) return error.ResultTooLarge;
@@ -146,6 +182,23 @@ pub fn Idempotency(comptime limits: Limits) type {
                 return error.CapacityExceeded;
             }
             count.reset();
+            // A live hit always precedes quota checks, including at capacity.
+            if (windowed and adapter.principal_limit < limits.max_entries) {
+                var quota = try conn.prepare(if (pg)
+                    "SELECT count(*) FROM (SELECT 1 FROM _idempotency_receipts WHERE namespace=decode($1,'hex') AND left(scope,64)=$2 LIMIT $3) AS bounded;"
+                else
+                    "SELECT count(*) FROM (SELECT 1 FROM _idempotency_receipts WHERE namespace=?1 AND substr(scope,1,64)=?2 LIMIT ?3);");
+                defer quota.finalize();
+                try quota.bindText(1, namespace);
+                try quota.bindText(2, scope[0..64]);
+                try quota.bindInt(3, adapter.principal_limit);
+                _ = try quota.step();
+                if (quota.columnInt(0) >= adapter.principal_limit) {
+                    quota.reset();
+                    try conn.commit();
+                    return error.PrincipalCapacityExceeded;
+                }
+            }
             const storage = try allocator.alloc(u8, limits.max_result_bytes);
             errdefer allocator.free(storage);
             const len = try callbacks.mutate(conn, callbacks.context, storage);
@@ -165,12 +218,31 @@ pub fn Idempotency(comptime limits: Limits) type {
             try insert.bindText(2, &scope);
             try insert.bindText(3, &payload_hash);
             try insert.bindText(4, encoded orelse storage[0..len]);
-            try insert.bindInt(5, input.now + limits.retention_seconds);
+            try insert.bindInt(5, now + limits.retention_seconds);
             _ = try insert.step();
+            // The sync fixture can terminate at the two ambiguous reply boundaries.
+            // Other executables compile out both calls.
+            const root = @import("root");
+            if (comptime windowed and @hasDecl(root, "syncFixtureCommitBoundary")) root.syncFixtureCommitBoundary("before");
             try conn.commit();
+            if (comptime windowed and @hasDecl(root, "syncFixtureCommitBoundary")) root.syncFixtureCommitBoundary("after");
             return .{ .storage = storage, .len = len, .replayed = false };
         }
     };
+}
+
+pub fn ledgerExists(conn: *db.Db) !bool {
+    return if (db.dbBackend(conn) == .postgres) pgLedgerExists(conn) else sqliteLedgerExists(conn);
+}
+
+pub fn ensureLedger(conn: *db.Db) !void {
+    if (db.dbBackend(conn) == .postgres) {
+        try ensurePgLedger(conn);
+    } else {
+        _ = try sqliteLedgerExists(conn);
+        try conn.exec("CREATE TABLE IF NOT EXISTS _idempotency_receipts (namespace TEXT NOT NULL, scope TEXT NOT NULL, payload TEXT NOT NULL, result TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(namespace, scope));");
+        try conn.exec("CREATE INDEX IF NOT EXISTS _idempotency_expiry ON _idempotency_receipts(namespace, expires, scope);");
+    }
 }
 
 fn lockNamespace(conn: *db.Db, namespace: []const u8) !void {
@@ -235,7 +307,7 @@ fn ensurePgLedger(conn: *db.Db) !void {
     if (!try pgLedgerExists(conn)) return error.InvalidReceiptLedger;
 }
 
-fn hashParts(out: *[64]u8, parts: []const []const u8) void {
+pub fn hashParts(out: *[64]u8, parts: []const []const u8) void {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     for (parts) |part| {
         var len: [8]u8 = undefined;

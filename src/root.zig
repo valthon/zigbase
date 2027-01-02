@@ -201,6 +201,8 @@ pub const Ctx = @import("ctx.zig").Ctx;
 /// See the `ctx.tx()` section of docs/framework.md.
 pub const Tx = @import("ctx.zig").Tx;
 /// SQLite/PostgreSQL, opt-in database mutation receipts with comptime resource limits.
+pub const SyncConfig = @import("sync.zig").Config;
+pub const SyncCollection = @import("sync.zig").Enrollment;
 pub const Idempotency = @import("idempotency.zig").Idempotency;
 pub const IdempotencyLimits = @import("idempotency.zig").Limits;
 pub const IdempotencyPrincipal = @import("idempotency.zig").Principal;
@@ -460,6 +462,11 @@ test {
     _ = @import("static_files.zig");
     _ = @import("api/error.zig");
     _ = @import("api/health.zig");
+    _ = @import("sync.zig");
+    if (@import("build_options").sync) {
+        _ = @import("sync_revisions.zig");
+        _ = @import("sync_receipts.zig");
+    }
     _ = @import("idempotency.zig");
     if (@import("build_options").rest_idempotency) _ = @import("rest_idempotency.zig");
     _ = @import("api/meta.zig");

@@ -459,6 +459,9 @@ fn updateImpl(alloc: std.mem.Allocator, io: std.Io, w: *db.Db, key: []const u8, 
         if (expected) |snapshot| try checkDefinitionSnapshot(sa, snapshot, old);
         // A metadata rebuild must never silently discard migration-owned schema. Check under
         // the metadata lock before any destructive DDL, including tenant-field changes.
+        // Remove only verified revision objects before the SQLite migration-object
+        // scan. The same schema transaction rotates revisions on both backends.
+        const tracked = if (comptime @import("build_options").sync) try @import("sync_revisions.zig").detach(sa, w, old) else false;
         if (d.kind == .sqlite) try checkSqliteRebuild(sa, w, old);
         const foreign = if (d.kind == .sqlite) try tableObjectsSqlite(&scratch, w, old.name) else &[_]TableObject{};
 
@@ -530,6 +533,7 @@ fn updateImpl(alloc: std.mem.Allocator, io: std.Io, w: *db.Db, key: []const u8, 
             std.log.info("provision: collection '{s}' restoring '{s}' after the unique-scope rebuild", .{ old.name, obj.name });
             try w.exec(try sa.dupeSentinel(u8, obj.sql, 0));
         }
+        if (tracked) try @import("sync_revisions.zig").install(sa, w, newc);
         try updateRow(sa, w, newc.id, newc); // persist user fields only
         try schema_gen.bump(w); // inside the tx: a rolled-back rebuild must not advertise a change
     }
@@ -1007,6 +1011,7 @@ fn deleteImpl(alloc: std.mem.Allocator, w: *db.Db, key: []const u8, comptime loo
     // SQLite's FTS5 shadow table is a separate table that `DROP TABLE` on the base would orphan;
     // drop it (and its triggers) first, in the same transaction (#507). The Postgres tsvector
     // column and its GIN index go with the table.
+    if (comptime @import("build_options").sync) _ = try @import("sync_revisions.zig").detach(sa, w, target);
     if (db.dbDialect(w).kind == .sqlite) try fts.dropIndexFor(sa, w, target);
     try w.exec(try sa.printSentinel("DROP TABLE {s};", .{try ddl.quoteIdent(sa, target.name)}, 0));
     var st = try w.prepare(try db.dbDialect(w).renumberPlaceholders(sa, "DELETE FROM \"_collections\" WHERE \"id\" = ?1;"));

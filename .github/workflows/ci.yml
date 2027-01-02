@@ -144,6 +144,14 @@ jobs:
         run: mise exec zig@0.17.1 -- zig build check-scheduler-contracts check-memory-job-contracts -Dcpu=baseline
       - name: Admission and realtime compile contracts
         run: mise exec zig@0.17.1 -- zig build check-admission-contracts check-realtime-cap-contracts
+      - name: Collection sync contracts and SQLite tests
+        run: |
+          mise exec zig@0.17.1 -- zig build check-sync-contracts
+          mise exec zig@0.17.1 -- zig build check-sync-contracts test-sync sync-fixture -Dsync=true
+          nm --defined-only zig-out/bin/zigbase > "$RUNNER_TEMP/sync-off"
+          nm --defined-only zig-out/bin/sync-fixture > "$RUNNER_TEMP/sync-on"
+          if grep -E 'sync_(revisions|receipts|http)\.' "$RUNNER_TEMP/sync-off"; then exit 1; fi
+          grep -F 'sync_revisions.Objects.install' "$RUNNER_TEMP/sync-on"
       - name: Disabled agent CLI rejects discovery and diagnostics
         run: mise exec python@3.13 -- python scripts/check-disabled-agent-cli.py zig-out-devtools-off/bin/zigbase
       - name: Gating invariant (absent-symbols check)
@@ -321,6 +329,10 @@ jobs:
         run: scripts/zig-fetch.sh
       - name: Unit + PostgreSQL driver tests (-Dpostgres=true -Dvector=true)
         run: mise exec zig@0.17.1 -- zig build test --summary all -Dpostgres=true -Dvector=true -Dquery-workbench=true -Ddurable-realtime=true -Drest-idempotency=true
+      - name: Collection sync engine on SQLite and PostgreSQL
+        run: |
+          mise exec zig@0.17.1 -- zig build test-sync -Dsync=true -Dpostgres=true
+          mise exec zig@0.17.1 -- zig build test-sync -Dsync=true -Dpostgres=true -Ddurable-realtime=true
       - name: PostgreSQL workbench paired gating and live HTTP
         run: |
           mise exec zig@0.17.1 -- zig build query-workbench-fixture -Dpostgres=true --prefix zig-out/workbench-off
@@ -340,6 +352,28 @@ jobs:
           mise exec python@3.13 -- python -c 'import os, psycopg; c = psycopg.connect(os.environ["ZIGBASE_PG_TEST_URL"], autocommit=True); c.execute("CREATE DATABASE zbresttest"); c.close()'
           mise exec zig@0.17.1 -- zig build rest-idempotency-fixture -Dpostgres=true -Drest-idempotency=true -Ddurable-realtime=true --prefix zig-out/rest-pg
           ZIGBASE_TEST_REST_IDEMPOTENCY_BINARY="$GITHUB_WORKSPACE/zig-out/rest-pg/bin/rest-idempotency-fixture" mise exec python@3.13 -- python -m pytest tests/admin/test_rest_idempotency.py -q
+      - name: Sync browser recovery, snapshots, retries and concurrent authorization
+        run: |
+          mise install node@24
+          (cd clients/typescript && mise exec node@24 -- npm ci && mise exec node@24 -- npm run build)
+          mise exec python@3.13 -- python -m pip install --quiet playwright
+          mise exec python@3.13 -- python -m playwright install --with-deps chromium
+          export ZIGBASE_TEST_SYNC_SDK="$GITHUB_WORKSPACE/clients/typescript/dist"
+          mise exec zig@0.17.1 -- zig build sync-fixture -Dsync=true -Dpostgres=true -Ddurable-realtime=true -Doptimize=fast
+          export ZIGBASE_SYNC_MEASURE="$RUNNER_TEMP"
+          export ZIGBASE_TEST_SYNC_BINARY="$GITHUB_WORKSPACE/zig-out/bin/sync-fixture"
+          mise exec python@3.13 -- python - <<'PYTHON'
+          import os, psycopg, pytest
+          from urllib.parse import urlsplit
+          url = os.environ["ZIGBASE_PG_TEST_URL"]
+          with psycopg.connect(url, autocommit=True) as conn:
+              conn.execute("CREATE DATABASE zbsynctest")
+              conn.execute("CREATE DATABASE zbsyncrecovery")
+          os.environ["ZIGBASE_SYNC_RECOVERY_PG_TEST_URL"] = urlsplit(url)._replace(path="/zbsyncrecovery").geturl()
+          os.environ["ZIGBASE_SYNC_PG_TEST_URL"] = urlsplit(url)._replace(path="/zbsynctest").geturl()
+          raise SystemExit(pytest.main(["tests/admin/test_sync_http.py", "tests/admin/test_sync_recovery.py", "-q"]))
+          PYTHON
+          cat "$RUNNER_TEMP/sqlite.json" "$RUNNER_TEMP/postgres.json"
       - name: Rails PostgreSQL row-source integration
         run: |
           mise exec python@3.13 -- python -m pip install --quiet pytest -r tools/rails/requirements-postgres.txt
@@ -399,7 +433,7 @@ jobs:
             postgres:16 \
             -c ssl=on -c ssl_cert_file=/etc/pgtls/server.crt -c ssl_key_file=/etc/pgtls/server.key
           # Wait until the server accepts connections.
-          for i in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             if docker exec pgtls pg_isready -h 127.0.0.1 -U zbpg -d zbpgtest >/dev/null 2>&1; then
               echo "postgres ready"; break
             fi
@@ -450,7 +484,7 @@ jobs:
             chrislusf/seaweedfs:4.46@sha256:08d516132314207d10c8e37cbffc1f32b147d870169688734cc61c6231625b62 \
             mini -dir=/data -master.telemetry=false -admin.ui=false \
             -webdav=false -s3.port.iceberg=0 -s3.port.lance=0
-          for i in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             if curl --fail --silent --head --max-time 2 \
               --aws-sigv4 aws:amz:us-east-1:s3 \
               --user "$ZIGBASE_S3_TEST_KEY:$ZIGBASE_S3_TEST_SECRET" \
@@ -513,12 +547,14 @@ jobs:
                    artifacts/examples/golfsim/zig-out/bin/golfsim \
                    artifacts/examples/blog/zig-out/bin/blog \
                    artifacts/examples/plugins/zig-out/bin/plugins
-          echo "ZIGBASE_TEST_BINARY=$GITHUB_WORKSPACE/artifacts/zig-out/bin/zigbase" >> "$GITHUB_ENV"
-          echo "ZIGBASE_TEST_DATING_BINARY=$GITHUB_WORKSPACE/artifacts/zig-out/bin/dating-server" >> "$GITHUB_ENV"
-          echo "ZIGBASE_TEST_AUTH2_BINARY=$GITHUB_WORKSPACE/artifacts/zig-out/bin/auth2-server" >> "$GITHUB_ENV"
-          echo "ZIGBASE_TEST_GOLFSIM_BINARY=$GITHUB_WORKSPACE/artifacts/examples/golfsim/zig-out/bin/golfsim" >> "$GITHUB_ENV"
-          echo "ZIGBASE_TEST_BLOG_BINARY=$GITHUB_WORKSPACE/artifacts/examples/blog/zig-out/bin/blog" >> "$GITHUB_ENV"
-          echo "ZIGBASE_TEST_PLUGINS_BINARY=$GITHUB_WORKSPACE/artifacts/examples/plugins/zig-out/bin/plugins" >> "$GITHUB_ENV"
+          {
+            echo "ZIGBASE_TEST_BINARY=$GITHUB_WORKSPACE/artifacts/zig-out/bin/zigbase"
+            echo "ZIGBASE_TEST_DATING_BINARY=$GITHUB_WORKSPACE/artifacts/zig-out/bin/dating-server"
+            echo "ZIGBASE_TEST_AUTH2_BINARY=$GITHUB_WORKSPACE/artifacts/zig-out/bin/auth2-server"
+            echo "ZIGBASE_TEST_GOLFSIM_BINARY=$GITHUB_WORKSPACE/artifacts/examples/golfsim/zig-out/bin/golfsim"
+            echo "ZIGBASE_TEST_BLOG_BINARY=$GITHUB_WORKSPACE/artifacts/examples/blog/zig-out/bin/blog"
+            echo "ZIGBASE_TEST_PLUGINS_BINARY=$GITHUB_WORKSPACE/artifacts/examples/plugins/zig-out/bin/plugins"
+          } >> "$GITHUB_ENV"
       - name: Cache npm downloads
         uses: actions/cache@v6
         with:
@@ -806,9 +842,11 @@ jobs:
           echo "ZIGBASE_TEST_IMPORT_BINARY=$GITHUB_WORKSPACE/artifacts/zig-out/bin/import-fixture" >> "$GITHUB_ENV"
           chmod +x artifacts/zig-out/bin/full-fixture
           chmod +x artifacts/zig-out/bin/admission-fixture
-          echo "ZIGBASE_TEST_ADMISSION_BINARY=$GITHUB_WORKSPACE/artifacts/zig-out/bin/admission-fixture" >> "$GITHUB_ENV"
-          echo "ZIGBASE_TEST_CAPACITY_BINARY=$GITHUB_WORKSPACE/artifacts/zig-out/bin/application-capacity" >> "$GITHUB_ENV"
-          echo "ZIGBASE_TEST_FULL_BINARY=$GITHUB_WORKSPACE/artifacts/zig-out/bin/full-fixture" >> "$GITHUB_ENV"
+          {
+            echo "ZIGBASE_TEST_ADMISSION_BINARY=$GITHUB_WORKSPACE/artifacts/zig-out/bin/admission-fixture"
+            echo "ZIGBASE_TEST_CAPACITY_BINARY=$GITHUB_WORKSPACE/artifacts/zig-out/bin/application-capacity"
+            echo "ZIGBASE_TEST_FULL_BINARY=$GITHUB_WORKSPACE/artifacts/zig-out/bin/full-fixture"
+          } >> "$GITHUB_ENV"
       - name: Install Python test deps + resolve Playwright version
         id: pw
         run: |

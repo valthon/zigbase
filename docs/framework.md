@@ -176,6 +176,7 @@ error.**
 | `pools` | Footprint levers: reader pool, scheduler workers (`.jobs`), lazy memory-job/submit workers (`.memory_jobs`), thread stack size, SQLite page cache. | always — these are levers on core connection/thread machinery, not an optional subsystem. |
 | `resource_profile` | Optional `.minimal`, `.balanced`, or `.throughput` defaults for existing pool levers; explicit `.pools` fields win. | data-only — selects constants, never enables a subsystem. |
 | `admission` | Optional positive `u32` `.max_requests` rejects excess synchronous HTTP work with 503. Optional positive `u32` `.max_work` shares capacity with outstanding memory jobs/`app.submit` and requires `.max_requests`. Optional positive `usize` `.max_job_bytes` independently bounds retained payload/name copies, without requiring HTTP admission. At least `.max_requests` or `.max_job_bytes` is required; both job budgets require `-Dcoordinated-admission=true`. | HTTP checks compile out without `.max_requests`; all state/diagnostics excluded when `.admission` is omitted; job accounting excluded without its build flag; one null app pointer remains. |
+| `sync` | [Collection sync](#collection-sync) for explicitly enrolled collections. Requires `-Dsync=true`. | excluded by default |
 | `rest_idempotency` | Explicit collection allowlist and receipt limits for [authenticated REST retries](#rest-record-idempotency). Requires `-Drest-idempotency=true`. | excluded when disabled; keyed requests are refused when unavailable. |
 | `query_workbench` | Optional `.{ .max_entries = 64, .slow_ms = 100 }` budgets for the [query workbench](#bounded-query-workbench-opt-in). Requires `-Dquery-workbench=true`. | build-flag gated — no statement fields, TLS, timestamps, state, or endpoints when off. |
 | `pagination` | Enable/disable offset & cursor list paging and pick the cursor token format. | always — core list-response plumbing. |
@@ -1913,6 +1914,161 @@ participating applications, wait out stored retention windows, verify receipt
 expiry against trusted server time, and explicitly delete only verified-expired
 receipts before retrying the copy. The copier never expires or deletes them for
 you. An empty ledger does not prevent migration.
+
+### Collection sync
+
+The experimental `-Dsync=true` flag compiles enrollment checks and transactional
+record revisions and retry receipts. Startup validates enrolled collections after provisioning and
+installs revision tracking on SQLite and PostgreSQL. Existing APIs keep their
+usual rules. The sync HTTP API is experimental. The [TypeScript browser SDK](typescript-sdk.md#offline-collection-sync-experimental) handles local edits and reconciliation.
+
+For an existing `tasks` collection with a writable text field named `title`, add this
+to the application configuration (using `zb` for the ZigBase import).
+
+```zig
+.sync = zb.SyncConfig{
+    .collections = &.{.{ .name = "tasks", .writable = &.{"title"} }},
+    .max_entries = 4096,
+    .retention_seconds = 3600,
+},
+```
+
+Declare 1–64 distinct base collections, each with explicit scalar writable fields.
+The receipt capacity (1–1,000,000 entries) and retention (1–31,536,000 seconds)
+are required. Setting the flag alone enrolls nothing. Applications with record hooks,
+system collections, TTL, dynamic abilities, hidden fields, encrypted fields or files
+are ineligible. Tenant ownership requires tenancy and the ownership field is read-only.
+
+List, view and update rules must be unlocked. The checker accepts `@public` and parses
+expressions with up to 512 tokens including the end marker. It checks both branches
+and list operands. Supported dependencies include local scalar fields, identity,
+request method, active tenant ID and role on tenant-owned collections, and writable
+request data on update. Relationship traversal, membership lists and arbitrary auth
+fields fail preflight. These checks classify dependencies only. They grant no access.
+Restart to recheck edits made after boot.
+
+#### Sync HTTP v1
+
+Check `capabilities.sync` in `GET /api/meta`. Use an ordinary user’s bearer
+token with epoch-based sessions. Superusers, cookie-only auth and table-backed
+sessions are unsupported. For tenant collections send `X-Account-Id` for one
+active membership. The normal signed active-account cookie is also recognized.
+Use HTTPS and keep snapshots, tokens and pending edits private.
+
+`GET /api/sync/v1/collections/tasks` returns a complete JSON snapshot with
+`scope`, `generation`, `window` and `rows`. Each row contains `id`, `version`
+and `record`. Both list and view must allow the row in the same read snapshot.
+Treat scope, window and version as opaque strings. Partition local data by
+origin, user, account, collection and scope. Discard late responses from an old
+scope. A new window alone does not imply a row changed.
+
+The server reads batches of up to 16 records in the same database snapshot.
+See the [recovery tests and resource measurements](../diagnostics/collection-sync/README.md)
+for sizing examples. No client query parameters or paging are supported.
+A pull checks at most 2,000
+candidates and returns at most 500 visible rows, 64 KiB per encoded row and
+1 MiB total. Each row also has 1 MiB of scratch space for decoding and
+encoding. Exceeding any of these limits returns HTTP 413. The candidate budget covers the whole collection, including
+other tenants. Four concurrent pulls per app configuration are allowed. A
+five-second budget is checked between rows and before commit. PostgreSQL also
+limits individual statements to five seconds during pulls, PATCH preflight
+reads and the PATCH write transaction, including waits for authorization and record locks.
+A timeout rolls back the edit. Retry HTTP 503 with the original mutation key
+and payload. A failed pull never replaces
+a snapshot. Suspend access if current authorization cannot be confirmed.
+
+Before committing an edit, sync scans the caller's visible snapshot under
+the writer lock and measures the same encoded rows. An oversized row or
+snapshot rolls back with HTTP 413 and leaves the mutation key available.
+Other writers or different visibility rules can still put a reader over
+budget. Reduce the data through ordinary CRUD and pull again to recover.
+
+Send `PATCH /api/sync/v1/collections/tasks` with these headers.
+
+| Header | Value |
+| --- | --- |
+| `Content-Type` | `application/json` |
+| `Idempotency-Key` | Unique mutation ID of 1–128 bytes |
+| `X-Sync-Scope` | Snapshot scope |
+| `X-Sync-Window` | Snapshot window |
+| `X-Sync-Record-Id` | Literal target ID, 1–255 printable non-space ASCII bytes. Do not URL-encode. |
+| `X-Sync-Version` | Target row version |
+
+The body is a nonempty JSON object up to 64 KiB, such as `{"title":"Pack"}`.
+Only absolute scalar assignments to enrolled fields are supported. Duplicate
+keys, operators, queries, create and delete are unsupported. List and view use
+GET context. Update uses PATCH with the original data, before and after writing.
+
+HTTP 200 returns `outcome` (`committed` or `stale`) and `replayed` (boolean).
+Refresh after either outcome. On a timeout or 503 retry the identical request.
+A 409 signals a conflict. A 410 signals an invalid or expired window, scope or
+version. Reconcile any uncertain outcome before issuing another mutation.
+A 401 or 404 requires fresh authorization or visibility checks. Hide unavailable
+rows and drafts. A 413 means the operation exceeded its budget.
+
+#### Sync retry receipts
+
+Enrolled applications share the idempotency ledger with a private sync namespace.
+Set `.max_entries_per_principal` to cap receipts across a principal’s accounts
+and collections. It defaults to the smaller of 128 and `.max_entries`. All
+writers must agree on limits. At capacity, new operations fail without evicting
+live receipts. Ordinary REST requests retain their existing behavior.
+
+The internal engine checks current access on every attempt. A retry must use
+the same actor, account, collection, record, mutation ID, base revision, window
+and exact request bytes. A committed or stale acknowledgement contains no row
+data. A stale operation needs a fresh read and a new mutation ID. A successful
+write, revision change, optional durable invalidation and receipt commit together.
+
+The private `_sync_receipt_state` table stores a deployment key and time floor.
+Protect it with the database backups. Windows bind the schema generation and
+retention setting. Expired windows cannot replay a receipt. The floor prevents
+clock rollback from reviving pruned operations, but cannot measure elapsed time
+while the server is offline. Keep database clocks synchronized.
+
+#### Revision storage and migrations
+
+The first enrolled startup takes a writer lock, installs a private revision table
+and triggers per collection, and backfills existing records. Budget for one extra
+row and primary-key entry per record and for a scan during startup. All enrolled
+collections share one installation transaction. A failed installation rolls back
+that transaction. Earlier application migrations and provisioning have their own
+transaction boundaries.
+
+Each insert and update, including a no-op, gets a fresh opaque revision. Reverting
+an edit or reusing a deleted record ID cannot restore the old revision. Deletes
+cascade to the revision table. Rollback restores both the record and its revision.
+Use stable record IDs and keep foreign keys and triggers enabled on every writer.
+Reading a revision confers no permission to read a record.
+
+A normal restart checks trigger definitions and row coverage and keeps revisions.
+ZigBase table rebuilds and collection renames refresh revisions in the schema
+transaction. Adjust the configured name after a rename. Deleting a collection
+removes its revision objects. Use sync-enabled binaries for schema operations
+while a database contains revision tables. Other binaries still run persisted
+database triggers on ordinary writes.
+
+**Removing the flag or allowlist alone leaves the database objects in place.**
+Before disabling sync, remove the enrollment and run a new transactional
+application migration in a sync-enabled binary with all other writers stopped.
+
+```zig
+fn detachTasks(m: *zb.Migrator) !void {
+    try m.detachSyncRevisions("tasks");
+}
+```
+
+Use the same migration before custom table replacement or after restoring a
+database. For a restore, also call `try m.rotateSyncWindows();` once in the
+transaction before restarting traffic. This invalidates outstanding windows
+and preserves the receipt ledger and time floor. Use a fresh migration ID
+that the restored database has never applied. Keep enrollment enabled to backfill fresh revisions at the next
+startup. Detachment requires an active transaction and verified tracking objects.
+If a trigger is missing or modified, startup refuses enrollment. Restore a known
+good schema before detaching. Missing rows with intact objects can be repaired
+by detaching and re-enrolling offline. Do not bypass triggers, truncate tables,
+or modify internal objects directly. Startup cannot detect historical edits made
+while tracking was bypassed if coverage and definitions have since been restored.
 
 ### REST record idempotency
 
@@ -6636,6 +6792,7 @@ code to comptime-dead when off, so a build that doesn't need a feature doesn't p
 | `-Dimage-thumbnails` | off | Named PNG/JPEG/WebP derivatives on built-in local storage via a trusted external ImageMagick executable; configure `.files.thumbnails`. Subprocess support, routes and admission state are excluded when off; no image codec is linked. See [thumbnails](thumbnails.md). |
 | `-Dresumable-uploads` | off | Principal-bound network-resume for file fields on existing records. Process-local by default, fully buffered, configurable session/byte/chunk/expiry budgets. SQLite restart persistence requires the additional `-Ddurable-resumable-uploads` flag and `.files.resumable.durable = true`; neither mode provides cross-instance durability. See [resumable uploads](resumable-uploads.md). |
 | `-Ddurable-resumable-uploads` | off | Compile SQLite/local upload persistence; requires `-Dresumable-uploads=true` and `.files.resumable.durable = true` to activate. Single-owner process-restart recovery with atomic completion receipts; still fully buffered, not cross-instance or power-loss durability. See [persistence limits](resumable-uploads.md#sqlite-process-restart-persistence). |
+| `-Dsync` | off | Compile collection enrollment and transactional record revisions. |
 | `-Drest-idempotency` | off | Compile opt-in persistent REST retry receipts. |
 | `-Dquery-workbench` | off | Bounded SQLite step and PostgreSQL client-exchange metrics, statement lifecycle timing, route attribution and repeated/slow shape counters. Structural EXPLAIN remains SQLite-only; no SQL/parameter capture. |
 | `-Dcoordinated-admission` | off | Compile memory/durable job admission: `.admission.max_work` shares HTTP/memory-job/durable-batch work capacity and requires `.max_requests`; independent `.max_job_bytes` bounds retained payload/name copy lengths without enabling HTTP admission. No RSS cap; durable claim payloads are not charged to `.max_job_bytes`. |

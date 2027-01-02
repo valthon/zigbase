@@ -5,13 +5,14 @@ if [[ $# != 2 ]]; then
   exit 2
 fi
 # Unstripped Debug builds provide a positive control for Zig lazy compilation.
-stock_symbols=$(nm "$1")
-enabled_symbols=$(nm "$2")
-if [[ "$stock_symbols" == *idempotency.Idempotency* ]]; then
+stock_symbols=$(nm --defined-only "$1")
+enabled_symbols=$(nm --defined-only "$2")
+pattern='idempotency\.Ledger\(.*\)\.execute$'
+if grep -E "$pattern" <<< "$stock_symbols" >/dev/null; then
   echo "unused idempotency execution leaked into stock binary" >&2
   exit 1
 fi
-if [[ "$enabled_symbols" != *idempotency.Idempotency* ]]; then
+if ! grep -E "$pattern" <<< "$enabled_symbols" >/dev/null; then
   echo "positive control lacks idempotency execution symbols" >&2
   exit 1
 fi
