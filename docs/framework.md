@@ -1971,7 +1971,10 @@ candidates and returns at most 500 visible rows, 64 KiB per encoded row and
 encoding. Exceeding any of these limits returns HTTP 413. The candidate budget covers the whole collection, including
 other tenants. Four concurrent pulls per app configuration are allowed. A
 five-second budget is checked between rows and before commit. PostgreSQL also
-limits individual statements to five seconds. A failed pull never replaces
+limits individual statements to five seconds during pulls and inside the
+PATCH transaction, including waits for authorization and record locks.
+A timeout rolls back the edit. Retry HTTP 503 with the original mutation key
+and payload. A failed pull never replaces
 a snapshot. Suspend access if current authorization cannot be confirmed.
 
 Before committing an edit, sync scans the caller's visible snapshot under

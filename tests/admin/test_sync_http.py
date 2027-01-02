@@ -105,7 +105,23 @@ def exercise(base, url, tmp_path):
     assert call(base, "GET", path, token=token)[1]["rows"] == before
     for fid in fillers:
         assert call(base, "DELETE", crud + "/" + fid, token=admin)[0] == 204
-    # The rejected mutation must not consume the key or advance the revision.
+    if url:
+        import psycopg
+        with psycopg.connect(url) as blocker, ThreadPoolExecutor() as pool:
+            blocker.execute("SELECT id FROM tasks WHERE id=%s FOR UPDATE", (rid,))
+            pending = pool.submit(send)
+            try:
+                assert_blocked(url, blocker)
+                assert pending.result(timeout=8)[0] == 503
+                # The same application writer must serve unrelated writes
+                # while the original lock is still held.
+                status, probe, _ = call(base, "POST", crud, {"title": "probe"}, admin)
+                assert status == 201
+                assert call(base, "DELETE", crud + "/" + probe["id"], token=admin)[0] == 204
+            finally:
+                blocker.rollback()
+        assert call(base, "GET", path, token=token)[1]["rows"] == [row]
+    # Rejections and lock timeouts must leave the key and revision reusable.
     assert send() == (200, {"outcome": "committed", "replayed": False})
     assert call(base, "PATCH", crud + "/" + rid, {"title": "later"}, admin)[0] == 200
     assert send() == (200, {"outcome": "committed", "replayed": True})

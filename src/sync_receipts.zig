@@ -194,6 +194,9 @@ pub fn Engine(comptime config: sync.Config) type {
 
             fn authorize(w: *db.Db, ctx: *anyopaque) !void {
                 const self = from(ctx);
+                // Bound lock waits on the shared writer, including schema and
+                // authorization rows. Commit or rollback restores the pool setting.
+                if (db.dbBackend(w) == .postgres) try w.exec("SET LOCAL statement_timeout = '5s';");
                 try generation.lock(w);
                 const op = self.op;
                 self.col = try sync.checkLive(self.allocator, w, self.entry, self.tenancy);
