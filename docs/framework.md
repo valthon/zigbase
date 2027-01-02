@@ -1967,7 +1967,8 @@ See the [recovery tests and resource measurements](../diagnostics/collection-syn
 for sizing examples. No client query parameters or paging are supported.
 A pull checks at most 2,000
 candidates and returns at most 500 visible rows, 64 KiB per encoded row and
-1 MiB total. The candidate budget covers the whole collection, including
+1 MiB total. Each row also has 1 MiB of scratch space for decoding and
+encoding. Exceeding any of these limits returns HTTP 413. The candidate budget covers the whole collection, including
 other tenants. Four concurrent pulls per app configuration are allowed. A
 five-second budget is checked between rows and before commit. PostgreSQL also
 limits individual statements to five seconds. A failed pull never replaces

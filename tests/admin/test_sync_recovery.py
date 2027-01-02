@@ -103,6 +103,12 @@ def test_sync_recovery(tmp_path, backend):
             db.execute("UPDATE tasks SET title=title")
             assert len(pull(base, token)["rows"]) == 1
 
+            # The row can exhaust hydration scratch before JSON sizing.
+            arg = "%s" if url else "?"
+            db.execute(f"UPDATE tasks SET title={arg}", ("x" * (1024 * 1024 + 1),))
+            assert call(base, "GET", PATH, token=token)[0] == 413
+            db.execute("UPDATE tasks SET title='initial'")
+
         report = os.environ.get("ZIGBASE_SYNC_MEASURE")
         if report:
             start = time.perf_counter()

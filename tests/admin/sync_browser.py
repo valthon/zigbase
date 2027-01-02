@@ -105,9 +105,19 @@ def check_browser(base, tmp_path, token, admin, rid):
             ctx.close()
             ctx = start(pw.chromium)
             a = page(ctx)
-            assert a.evaluate("async () => (await tasks.sync()).records[0].title") == "newer"
+            # A sees its draft over a newer snapshot. B can finish replay,
+            # but that does not mean A has seen the record underneath.
+            assert a.evaluate("""async () => {
+              window.lose = true;
+              const v = await tasks.sync();
+              return v.pending[0] === rid && v.records[0].title === "offline";
+            }""")
             assert a.evaluate("sent[0]") == first
             b = page(ctx)
+            assert b.evaluate("async () => (await tasks.sync()).records[0].title") == "newer"
+            a.evaluate("window.offline = window.lose = false")
+            assert a.evaluate("denied(tasks.update(rid, {title:'unseen'}))")
+            assert a.evaluate("async () => (await tasks.read()).records[0].title") == "newer"
             b.evaluate("tasks.read()")
             assert call(base, "PATCH", crud, {"title": "remote"}, admin)[0] == 200
             assert a.evaluate("""async () => {

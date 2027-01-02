@@ -1,12 +1,14 @@
 const std = @import("std");
 const zb = @import("zigbase");
 
+extern "c" fn _Exit(status: c_int) noreturn;
+
 var crash_at: ?[]const u8 = null;
 
 // Exit without unwinding the writer, sending a response or running shutdown hooks.
 pub fn syncFixtureCommitBoundary(point: []const u8) void {
     if (crash_at) |selected| {
-        if (std.mem.eql(u8, selected, point)) std.process.exit(86);
+        if (std.mem.eql(u8, selected, point)) _Exit(86);
     }
 }
 

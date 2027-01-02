@@ -94,8 +94,11 @@ export function syncCollection<T extends ZbRecord = ZbRecord>(client: Client, na
       function result() {
         check();
         if (!state || !accessible()) throw new Error("Sync requires a fresh snapshot");
+        const displayed = view(state);
         seen = new Map(state.snapshot.rows.map(row => [row.id, row.version]));
-        return view(state);
+        // A different tab can settle the draft before this tab reads again.
+        for (const id of displayed.pending) seen.delete(id);
+        return displayed;
       }
       async function pull(): Promise<boolean> {
         const response = await request();

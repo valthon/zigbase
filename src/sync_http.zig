@@ -74,8 +74,8 @@ fn readContext(context: Context) Context {
     return get;
 }
 
-// A null output measures the same wire representation before accepting an edit.
-fn snapshot(a: std.mem.Allocator, io: std.Io, r: *db.Db, col: Collection, context: Context, versions: receipts.Versions, window: []const u8, deadline: i128, output: ?*std.Io.Writer) !void {
+// Encode the same bounded response for pulls and pre-commit validation.
+fn snapshot(a: std.mem.Allocator, io: std.Io, r: *db.Db, col: Collection, context: Context, versions: receipts.Versions, window: []const u8, deadline: i128) ![]const u8 {
     const table = try @import("ddl.zig").quoteIdent(a, col.name);
     // Preserve the collection-wide work ceiling before applying visibility.
     {
@@ -98,12 +98,18 @@ fn snapshot(a: std.mem.Allocator, io: std.Io, r: *db.Db, col: Collection, contex
     defer batch.finalize();
     const cursor = try records.bindParams(&batch, get.params, try records.bindParams(&batch, list.params, 1));
 
-    const header = try std.json.Stringify.valueAlloc(a, .{ .scope = &versions.scope, .generation = versions.generation_id, .window = window }, .{});
-    if (output) |out| try out.writeAll(header[0 .. header.len - 1]);
-    if (output) |out| try out.writeAll(",\"rows\":[");
-    var bytes = header.len - 1 + ",\"rows\":[".len + "]}".len;
-    // Discard policy, hydration and encoding scratch after each row.
-    // Keep only the bounded wire representation in the response.
+    var out = std.Io.Writer.fixed(try a.alloc(u8, 1024 * 1024));
+    var json: std.json.Stringify = .{ .writer = &out };
+    try json.beginObject();
+    try json.objectField("scope");
+    try json.write(&versions.scope);
+    try json.objectField("generation");
+    try json.write(versions.generation_id);
+    try json.objectField("window");
+    try json.write(window);
+    try json.objectField("rows");
+    try json.beginArray();
+    // Only this fixed per-row allocator maps exhaustion to a size error.
     var scratch = std.heap.FixedBufferAllocator.init(try a.alloc(u8, 1024 * 1024));
     var last_id: []const u8 = "";
     var rows: usize = 0;
@@ -119,23 +125,24 @@ fn snapshot(a: std.mem.Allocator, io: std.Io, r: *db.Db, col: Collection, contex
             if (id.len == 0 or id.len > 128) return error.TooLarge;
             if (rows >= 500) return error.TooLarge;
             const rev = try revisions.parseRevision(batch.columnText(@intCast(3 + col.fields.len)));
-            const record = try records.rowToObject(temp, &batch, col, null);
+            const record = records.rowToObject(temp, &batch, col, null) catch |err| switch (err) {
+                error.OutOfMemory => return error.TooLarge,
+                else => return err,
+            };
             const version = versions.encode(id, rev);
-            const row = try std.json.Stringify.valueAlloc(temp, .{ .id = id, .version = &version, .record = record }, .{});
-            bytes += row.len + @as(usize, @intFromBool(rows != 0));
-            if (row.len > 65536 or bytes > 1048576) return error.TooLarge;
-            if (output) |out| {
-                if (rows != 0) try out.writeByte(',');
-            }
-            if (output) |out| try out.writeAll(row);
+            const start_byte = out.end + @as(usize, @intFromBool(rows != 0));
+            json.write(.{ .id = id, .version = &version, .record = record }) catch return error.TooLarge;
+            if (out.end - start_byte > 65536) return error.TooLarge;
             rows += 1;
             if (rows - start == 16) last_id = try a.dupe(u8, id);
         }
         if (rows - start < 16) break;
         batch.reset();
     }
-    if (output) |out| try out.writeAll("]}");
+    json.endArray() catch return error.TooLarge;
+    json.endObject() catch return error.TooLarge;
     if (std.Io.Timestamp.now(io, .boot).nanoseconds > deadline) return error.Busy;
+    return out.buffered();
 }
 
 const Mutation = struct {
@@ -188,7 +195,7 @@ const Mutation = struct {
         if (s.result != null) {
             const io = s.ctx.app.?.io;
             const deadline = std.Io.Timestamp.now(io, .boot).nanoseconds + 5 * std.time.ns_per_s;
-            try snapshot(a, io, w, col, readContext(s.context), s.versions, op.window, deadline, null);
+            _ = try snapshot(a, io, w, col, readContext(s.context), s.versions, op.window, deadline);
         }
     }
 
@@ -242,10 +249,9 @@ fn Routes(comptime config: sync.Config) type {
             if (policy.decide(col, .list, &identity.context) == .deny_locked) return error.Forbidden;
             const versions = try receipts.Versions.init(&r, identity.scope, config.retention_seconds);
             const window = try Engine.issue(a, app.io, &r, identity.scope);
-            var out = std.Io.Writer.Allocating.init(a);
-            try snapshot(a, app.io, &r, col, identity.context, versions, window, deadline, &out.writer);
+            const body = try snapshot(a, app.io, &r, col, identity.context, versions, window, deadline);
             try r.commit();
-            return .{ .status = 200, .body = out.written() };
+            return .{ .status = 200, .body = body };
         }
 
         fn push(ctx: *http.RequestCtx, entry: sync.Enrollment) !http.Response {
